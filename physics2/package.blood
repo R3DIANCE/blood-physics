@@ -3,7 +3,7 @@
 /// no allocation once warm. Based on Box2D by Erin Catto.
 Package {
     name: "physics2"
-    version: "0.3.0"
+    version: "0.4.0"
     caps: []
     // The tests of `step_with` need threads.
     test_caps: [.Scheduler]

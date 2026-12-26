@@ -500,8 +500,8 @@ fn warm_joints<F: physics.Field>(steps: [JointStep], on: F, mut st: [[f32; 8]]) 
 /// Writes velocities back. Bodies without mass kept theirs; body 0 stays at rest.
 @inline(always)
 fn keep<F: physics.Field>(on: F, mut st: [[f32; 8]], a: u64, b: u64, sa: State, sb: State, m: Moving) {
-    on.set_row4(mut st, a, physics.load(State { v: m.va, w: m.wa, dp: sa.dp, dq: sa.dq }.numbers()))
-    on.set_row4(mut st, b, physics.load(State { v: m.vb, w: m.wb, dp: sb.dp, dq: sb.dq }.numbers()))
+    on.set_first(mut st, a, State { v: m.va, w: m.wa, dp: sa.dp, dq: sa.dq }.numbers())
+    on.set_first(mut st, b, State { v: m.vb, w: m.wb, dp: sb.dp, dq: sb.dq }.numbers())
 }
 
 fn solve_joints<F: physics.Field>(js: Vec<Joint>, mut steps: [JointStep], on: F, mut st: [[f32; 8]], h: f32, inv_h: f32, use_bias: bool) {

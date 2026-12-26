@@ -638,14 +638,16 @@ fn warm_joints<F: physics.Field>(steps: [JointStep], on: F, mut st: [[f32; 8]]) 
 /// Writes velocities back. Bodies without mass kept theirs; body 0 stays at rest.
 @inline(always)
 fn keep<F: physics.Field>(on: F, mut st: [[f32; 8]], a: u32, b: u32, m: Moving) {
-    on.set_row6(mut st, 2 * a.to_u64(), physics.load([m.va.x, m.va.y, m.va.z, m.wa.x, m.wa.y, m.wa.z, 0.0, 0.0]))
-    on.set_row6(mut st, 2 * b.to_u64(), physics.load([m.vb.x, m.vb.y, m.vb.z, m.wb.x, m.wb.y, m.wb.z, 0.0, 0.0]))
+    on.set_half(mut st, 2 * a.to_u64(), 0, [physics.pair(m.va.x, m.va.y), physics.pair(m.va.z, m.wa.x)])
+    on.set_half(mut st, 2 * a.to_u64(), 1, [physics.pair(m.wa.y, m.wa.z), 0.0])
+    on.set_half(mut st, 2 * b.to_u64(), 0, [physics.pair(m.vb.x, m.vb.y), physics.pair(m.vb.z, m.wb.x)])
+    on.set_half(mut st, 2 * b.to_u64(), 1, [physics.pair(m.wb.y, m.wb.z), 0.0])
 }
 
 @inline(always)
 fn moving<F: physics.Field>(on: F, st: [[f32; 8]], a: u32, b: u32) -> Moving {
-    let x = physics.store(on.row6(st, 2 * a.to_u64()))
-    let y = physics.store(on.row6(st, 2 * b.to_u64()))
+    let x = on.row(st, 2 * a.to_u64())
+    let y = on.row(st, 2 * b.to_u64())
     Moving { va: vec(x[0], x[1], x[2]), wa: vec(x[3], x[4], x[5]), vb: vec(y[0], y[1], y[2]), wb: vec(y[3], y[4], y[5]) }
 }
 

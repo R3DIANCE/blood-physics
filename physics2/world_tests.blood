@@ -546,7 +546,7 @@ test "the same calls give the same bits, on any number of threads" {
             assert x == a && y == c
         }
         // The same on every machine, in every build. Changes when the solver or the scene does.
-        assert a == 7743316651549944075
+        assert a == 16817133303032789201
     }
 }
 

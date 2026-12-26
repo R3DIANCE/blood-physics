@@ -16,14 +16,14 @@ struct State {
 /// loads eight bodies with eight instructions. State 0 stands for every static body.
 @inline(always)
 fn open<F: physics.Field>(on: F, st: [[f32; 8]], i: u64) -> State {
-    let s = physics.store(on.row(st, 2 * i))
-    let p = physics.store(on.row(st, 2 * i + 1))
+    let s = on.row(st, 2 * i)
+    let p = on.row(st, 2 * i + 1)
     State { v: vec(s[0], s[1], s[2]), w: vec(s[3], s[4], s[5]), dp: vec(p[0], p[1], p[2]), dq: math.Quat { x: p[4], y: p[5], z: p[6], w: p[7] } }
 }
 @inline(always)
 fn close<F: physics.Field>(on: F, mut st: [[f32; 8]], i: u64, s: State) {
-    on.set_row(mut st, 2 * i, physics.load([s.v.x, s.v.y, s.v.z, s.w.x, s.w.y, s.w.z, 0.0, 0.0]))
-    on.set_row(mut st, 2 * i + 1, physics.load([s.dp.x, s.dp.y, s.dp.z, 0.0, s.dq.x, s.dq.y, s.dq.z, s.dq.w]))
+    on.set_row(mut st, 2 * i, [s.v.x, s.v.y, s.v.z, s.w.x, s.w.y, s.w.z, 0.0, 0.0])
+    on.set_row(mut st, 2 * i + 1, [s.dp.x, s.dp.y, s.dp.z, 0.0, s.dq.x, s.dq.y, s.dq.z, s.dq.w])
 }
 
 /// Appends a state.
@@ -65,27 +65,27 @@ fn Vecs.minus(a: Vecs, b: Vecs, s: simd<f32, 8>) -> Vecs { Vecs { x: physics.min
 @derive(Copy)
 struct Speeds { v: Vecs, w: Vecs }
 
+/// The rows of eight states: the first with the velocities, or with `plus` 1 the one after it.
+@inline(always)
+fn rows_of(i: [u32; 8], plus: u64) -> [u64; 8] {
+    [
+        2 * i[0].to_u64() + plus, 2 * i[1].to_u64() + plus, 2 * i[2].to_u64() + plus, 2 * i[3].to_u64() + plus,
+        2 * i[4].to_u64() + plus, 2 * i[5].to_u64() + plus, 2 * i[6].to_u64() + plus, 2 * i[7].to_u64() + plus,
+    ]
+}
+
 @inline(always)
 fn speeds<F: physics.Field>(on: F, st: [[f32; 8]], i: [u32; 8]) -> Speeds {
-    let m = physics.Rows {
-        r0: on.row6(st, 2 * i[0].to_u64()), r1: on.row6(st, 2 * i[1].to_u64()), r2: on.row6(st, 2 * i[2].to_u64()), r3: on.row6(st, 2 * i[3].to_u64()),
-        r4: on.row6(st, 2 * i[4].to_u64()), r5: on.row6(st, 2 * i[5].to_u64()), r6: on.row6(st, 2 * i[6].to_u64()), r7: on.row6(st, 2 * i[7].to_u64()),
-    }.turned(true)
-    Speeds { v: Vecs { x: m.r0, y: m.r1, z: m.r2 }, w: Vecs { x: m.r3, y: m.r4, z: m.r5 } }
+    let m = physics.gather(on, st, rows_of(i, 0), 0)
+    let n = physics.gather(on, st, rows_of(i, 0), 1)
+    Speeds { v: Vecs { x: m.c0, y: m.c1, z: m.c2 }, w: Vecs { x: m.c3, y: n.c0, z: n.c1 } }
 }
 
 @inline(always)
 fn keep_speeds<F: physics.Field>(on: F, mut st: [[f32; 8]], i: [u32; 8], s: Speeds) {
     let zero = physics.wide(0.0)
-    let t = physics.Rows { r0: s.v.x, r1: s.v.y, r2: s.v.z, r3: s.w.x, r4: s.w.y, r5: s.w.z, r6: zero, r7: zero }.turned(true)
-    on.set_row6(mut st, 2 * i[0].to_u64(), t.r0)
-    on.set_row6(mut st, 2 * i[1].to_u64(), t.r1)
-    on.set_row6(mut st, 2 * i[2].to_u64(), t.r2)
-    on.set_row6(mut st, 2 * i[3].to_u64(), t.r3)
-    on.set_row6(mut st, 2 * i[4].to_u64(), t.r4)
-    on.set_row6(mut st, 2 * i[5].to_u64(), t.r5)
-    on.set_row6(mut st, 2 * i[6].to_u64(), t.r6)
-    on.set_row6(mut st, 2 * i[7].to_u64(), t.r7)
+    physics.scatter(on, mut st, rows_of(i, 0), 0, physics.Columns { c0: s.v.x, c1: s.v.y, c2: s.v.z, c3: s.w.x })
+    physics.scatter(on, mut st, rows_of(i, 0), 1, physics.Columns { c0: s.w.y, c1: s.w.z, c2: zero, c3: zero })
 }
 
 /// How far eight bodies have moved, and a direction as seen after undoing their turn: the gap of a
@@ -95,17 +95,16 @@ struct Places { dp: Vecs, n: Vecs }
 
 @inline(always)
 fn places<F: physics.Field>(on: F, st: [[f32; 8]], i: [u32; 8], n: Vecs) -> Places {
-    let m = physics.Rows {
-        r0: on.row(st, 2 * i[0].to_u64() + 1), r1: on.row(st, 2 * i[1].to_u64() + 1), r2: on.row(st, 2 * i[2].to_u64() + 1), r3: on.row(st, 2 * i[3].to_u64() + 1),
-        r4: on.row(st, 2 * i[4].to_u64() + 1), r5: on.row(st, 2 * i[5].to_u64() + 1), r6: on.row(st, 2 * i[6].to_u64() + 1), r7: on.row(st, 2 * i[7].to_u64() + 1),
-    }.turned(true)
+    let m = physics.gather(on, st, rows_of(i, 1), 0)
+    let r = physics.gather(on, st, rows_of(i, 1), 1)
     let two = physics.wide(2.0)
-    let q = Vecs { x: m.r4, y: m.r5, z: m.r6 }
+    let q = Vecs { x: r.c0, y: r.c1, z: r.c2 }
     let t = n.cross(q).scale(two)
-    Places { dp: Vecs { x: m.r0, y: m.r1, z: m.r2 }, n: n.plus(t, m.r7).add(t.cross(q)) }
+    Places { dp: Vecs { x: m.c0, y: m.c1, z: m.c2 }, n: n.plus(t, r.c3).add(t.cross(q)) }
 }
 
 const NIL: [f32; 8] = [0.0; 8]
+const EMPTY: Block = Block {}
 
 /// One point of eight contacts.
 @derive(Copy)

@@ -4,14 +4,15 @@ namespace physics
 
 /// `rows` holds the numbers of [[Alone]]; with a [[Window]] it is empty.
 pub trait Field {
-    fn row(f: Self, rows: [[f32; 8]], i: u64) -> simd<f32, 8>;
-    fn set_row(f: Self, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>);
-    /// The first six numbers, and zeros.
-    fn row6(f: Self, rows: [[f32; 8]], i: u64) -> simd<f32, 8>;
-    /// Writes the first six numbers. What the last two become is open.
-    fn set_row6(f: Self, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>);
-    /// Writes the first four numbers. The last four must be those that are there already.
-    fn set_row4(f: Self, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>);
+    fn row(f: Self, rows: [[f32; 8]], i: u64) -> [f32; 8];
+    fn set_row(f: Self, mut rows: [[f32; 8]], i: u64, v: [f32; 8]);
+    /// The first four numbers (`k` 0) or the last four (`k` 1), see [[pair]].
+    fn half(f: Self, rows: [[f32; 8]], i: u64, k: u64) -> [f64; 2];
+    /// Leaves the other half alone. What it does to row 0 must be what is there already.
+    fn set_half(f: Self, mut rows: [[f32; 8]], i: u64, k: u64, v: [f64; 2]);
+    /// Changes the first four numbers, or in row 0 nothing. The last four must be those that are there
+    /// already: a processor reads a whole row faster if it was written as a whole.
+    fn set_first(f: Self, mut rows: [[f32; 8]], i: u64, v: [f32; 8]);
 }
 
 /// One thread has all the rows.
@@ -20,15 +21,23 @@ pub struct Alone {}
 
 impl Field for Alone {
     @inline(always)
-    fn row(_: Alone, rows: [[f32; 8]], i: u64) -> simd<f32, 8> { load(rows[i]) }
+    fn row(_: Alone, rows: [[f32; 8]], i: u64) -> [f32; 8] { rows[i] }
     @inline(always)
-    fn set_row(_: Alone, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>) { rows[i] = store(v) }
+    fn set_row(_: Alone, mut rows: [[f32; 8]], i: u64, v: [f32; 8]) { rows[i] = v }
     @inline(always)
-    fn row6(_: Alone, rows: [[f32; 8]], i: u64) -> simd<f32, 8> { load(rows[i]) }
+    fn half(_: Alone, rows: [[f32; 8]], i: u64, k: u64) -> [f64; 2] {
+        let bytes: [u8; 16] = [0; 16]
+        std.simd.f32x4.store(std.simd.f32x4.load_slice(rows[i], 4 * k), mut bytes, 0)
+        std.simd.f64x2.to_array(std.simd.f64x2.load(bytes, 0))
+    }
     @inline(always)
-    fn set_row6(_: Alone, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>) { rows[i] = store(v) }
+    fn set_half(_: Alone, mut rows: [[f32; 8]], i: u64, k: u64, v: [f64; 2]) {
+        let bytes: [u8; 16] = [0; 16]
+        std.simd.f64x2.store(std.simd.f64x2.from_array(v), mut bytes, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(bytes, 0), mut rows[i][0..], 4 * k)
+    }
     @inline(always)
-    fn set_row4(_: Alone, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>) { rows[i] = store(v) }
+    fn set_first(_: Alone, mut rows: [[f32; 8]], i: u64, v: [f32; 8]) { rows[i] = v }
 }
 
 /// Rows for many threads, four cells of two numbers each. Contacts and joints of one colour share no
@@ -41,49 +50,40 @@ impl Field for Alone {
 pub struct Window { pub cells: [std.sync.Atomic<u64>] }
 
 @inline(always)
-priv fn pair(x: f32, y: f32) -> u64 { x.to_bits().to_u64() | (y.to_bits().to_u64() << 32) }
-@inline(always)
 priv fn low_of(x: u64) -> f32 { std.f32.from_bits((x & 0xFFFF_FFFF).to_u32()) }
 @inline(always)
 priv fn high_of(x: u64) -> f32 { std.f32.from_bits((x >> 32).to_u32()) }
 
 impl Field for Window {
     @inline(always)
-    fn row(f: Window, _: [[f32; 8]], i: u64) -> simd<f32, 8> {
-        let a = f.cells[4 * i].load(.Relaxed)
-        let b = f.cells[4 * i + 1].load(.Relaxed)
-        let c = f.cells[4 * i + 2].load(.Relaxed)
-        let d = f.cells[4 * i + 3].load(.Relaxed)
-        load([low_of(a), high_of(a), low_of(b), high_of(b), low_of(c), high_of(c), low_of(d), high_of(d)])
+    fn row(f: Window, _: [[f32; 8]], i: u64) -> [f32; 8] {
+        let c = f.cells[4 * i..4 * i + 4]
+        let x = c[0].load(.Relaxed)
+        let y = c[1].load(.Relaxed)
+        let z = c[2].load(.Relaxed)
+        let w = c[3].load(.Relaxed)
+        [low_of(x), high_of(x), low_of(y), high_of(y), low_of(z), high_of(z), low_of(w), high_of(w)]
     }
     @inline(always)
-    fn set_row(f: Window, mut _: [[f32; 8]], i: u64, v: simd<f32, 8>) {
-        let x = store(v)
-        f.cells[4 * i].store(pair(x[0], x[1]), .Relaxed)
-        f.cells[4 * i + 1].store(pair(x[2], x[3]), .Relaxed)
-        f.cells[4 * i + 2].store(pair(x[4], x[5]), .Relaxed)
-        f.cells[4 * i + 3].store(pair(x[6], x[7]), .Relaxed)
+    fn set_row(f: Window, mut _: [[f32; 8]], i: u64, v: [f32; 8]) {
+        let c = f.cells[4 * i..4 * i + 4]
+        c[0].store(pair(v[0], v[1]).to_bits(), .Relaxed)
+        c[1].store(pair(v[2], v[3]).to_bits(), .Relaxed)
+        c[2].store(pair(v[4], v[5]).to_bits(), .Relaxed)
+        c[3].store(pair(v[6], v[7]).to_bits(), .Relaxed)
     }
     @inline(always)
-    fn row6(f: Window, _: [[f32; 8]], i: u64) -> simd<f32, 8> {
-        let a = f.cells[4 * i].load(.Relaxed)
-        let b = f.cells[4 * i + 1].load(.Relaxed)
-        let c = f.cells[4 * i + 2].load(.Relaxed)
-        load([low_of(a), high_of(a), low_of(b), high_of(b), low_of(c), high_of(c), 0.0, 0.0])
+    fn half(f: Window, _: [[f32; 8]], i: u64, k: u64) -> [f64; 2] {
+        let c = f.cells[4 * i + 2 * k..4 * i + 2 * k + 2]
+        [std.f64.from_bits(c[0].load(.Relaxed)), std.f64.from_bits(c[1].load(.Relaxed))]
     }
     @inline(always)
-    fn set_row6(f: Window, mut _: [[f32; 8]], i: u64, v: simd<f32, 8>) {
+    fn set_half(f: Window, mut _: [[f32; 8]], i: u64, k: u64, v: [f64; 2]) {
         if i == 0 { return }
-        let x = store(v)
-        f.cells[4 * i].store(pair(x[0], x[1]), .Relaxed)
-        f.cells[4 * i + 1].store(pair(x[2], x[3]), .Relaxed)
-        f.cells[4 * i + 2].store(pair(x[4], x[5]), .Relaxed)
+        let c = f.cells[4 * i + 2 * k..4 * i + 2 * k + 2]
+        c[0].store(v[0].to_bits(), .Relaxed)
+        c[1].store(v[1].to_bits(), .Relaxed)
     }
     @inline(always)
-    fn set_row4(f: Window, mut _: [[f32; 8]], i: u64, v: simd<f32, 8>) {
-        if i == 0 { return }
-        let x = store(v)
-        f.cells[4 * i].store(pair(x[0], x[1]), .Relaxed)
-        f.cells[4 * i + 1].store(pair(x[2], x[3]), .Relaxed)
-    }
+    fn set_first(f: Window, mut rows: [[f32; 8]], i: u64, v: [f32; 8]) { f.set_half(mut rows, i, 0, [pair(v[0], v[1]), pair(v[2], v[3])]) }
 }

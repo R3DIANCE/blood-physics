@@ -1,7 +1,7 @@
 name: test
 on:
   push:
-    branches: [main]
+    branches: [main, release]
   pull_request:
 permissions:
   contents: read
@@ -26,6 +26,14 @@ jobs:
       # One test compares fixed worlds with the bits they had on Windows.
       - run: blood test
       - run: blood test --release
+      # The build for older processors has to give the same bits.
+      - run: BLOOD_CPU=x86-64 blood test --release
+      - name: Every scene has the bits written down, in both builds, on one thread and four
+        run: |
+          blood build bench.main --release -o "$RUNNER_TEMP/v3"
+          BLOOD_CPU=x86-64 blood build bench.main --release -o "$RUNNER_TEMP/old"
+          python3 bench/scenes.py "$RUNNER_TEMP/scenes"
+          python3 bench/bits.py "$RUNNER_TEMP/scenes" "$RUNNER_TEMP/v3" "$RUNNER_TEMP/old"
       # Looks for data races while several threads step a world.
       - run: blood test --tsan -k "threads"
       # The packages as other projects get them: added as dependencies, where stricter rules apply.
@@ -49,6 +57,16 @@ jobs:
       - run: blood check
       - run: blood test
       - run: blood test --release
+      - name: Every scene has the bits written down, in both builds, on one thread and four
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"; $PSNativeCommandUseErrorActionPreference = $true
+          blood build bench.main --release -o "$env:RUNNER_TEMP/v3.exe"
+          $env:BLOOD_CPU = "x86-64"
+          blood build bench.main --release -o "$env:RUNNER_TEMP/old.exe"
+          python bench/scenes.py "$env:RUNNER_TEMP/scenes"
+          python bench/bits.py "$env:RUNNER_TEMP/scenes" "$env:RUNNER_TEMP/v3.exe" "$env:RUNNER_TEMP/old.exe"
+          blood test --release
   # The same scenes in Box2D and Box3D, body by body and step by step.
   compare:
     runs-on: ubuntu-24.04

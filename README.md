@@ -17,12 +17,12 @@ that he neither made nor endorses.
 
 | 2D | 3D |
 |---|---|
-| `blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path physics3` |
+| `blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path physics3` |
 
 and beside either of them
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path core --name physics
 blood pkg add math
 ```
 
@@ -61,7 +61,7 @@ More programs, all of them run by CI: [2D](physics2/README.md), [3D](physics3/RE
 who adds it grants the capability for it (`threads3` for 3D):
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path threads2 --caps=Scheduler
+blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path threads2 --caps=Scheduler
 ```
 
 ```blood

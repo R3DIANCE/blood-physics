@@ -1,6 +1,7 @@
 namespace bench
 
-/// `bench FILE STEPS time [THREADS]` or `bench FILE STEPS dump EVERY [THREADS]`
+/// `bench FILE STEPS time [THREADS]`, `bench FILE STEPS bits THREADS`, which uses all threads even
+/// for little work, or `bench FILE STEPS dump EVERY [THREADS]`
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -15,7 +16,7 @@ pub fn main() fails { std.sys.IoError } {
         let last = if every > 0 { 4u64 } else { 3 }
         let threads = if args.len() > last { std.num.parse_u64(args[last]) ?? 1 } else { 1 }
         provide { std.tasks.PoolTasks, threads2.Pool, threads3.Pool } {
-            let out = if args[0].ends_with(".3d") { run3(move words, steps, every, threads) } else { run2(move words, steps, every, threads) }
+            let out = if args[0].ends_with(".3d") { run3(move words, steps, every, threads, args[2] == "bits") } else { run2(move words, steps, every, threads, args[2] == "bits") }
             std.sys.Stdio.write_out(out)?
         }
     }

@@ -17,8 +17,9 @@ fn laid(mut w: physics3.World, move m: Result<physics3.Mesh, physics.Refused>) -
     physics3.sphere(0.1)
 }
 
-fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs { physics3.Hands } {
+fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64, always: bool) -> str needs { physics3.Hands } {
     let crew = physics3.Crew.new(threads)
+    if always { crew.least = 0 }
     let t = Tape { words: move words, at: 0 }
     let def = physics3.WorldDef { gravity: t.v3() }
     def.substeps = t.next().to_u32()

@@ -6,7 +6,7 @@ islands, sleeping and graph colouring. It does nothing alone. Add it beside one 
 its types:
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path core --name physics
 ```
 
 | | |

@@ -264,6 +264,8 @@ fn World.settle_touches(mut w: World) {
         }
     }
     for k in 0..w.gone.len() { w.drop_contact(w.gone[k], false) }
+    // One colour in each step is enough, since the order lasts.
+    w.net.tidy_color(w.count % physics.OVERFLOW, mut w.keys, mut w.spare_keys)
 }
 
 /// The radius with which a shape rolls.
@@ -412,7 +414,7 @@ fn World.fill_blocks(w: World, mut blocks: Vec<Block>, color: u32, from: u64, to
     let per = per_block(color)
     for k in from..to {
         let lane = (k - from) % per
-        if lane == 0 { blocks.push(Block {}) }
+        if lane == 0 { blocks.push(EMPTY) }
         let e = w.net.colors[color][k]
         let na = w.net.contacts[e].a
         let nb = w.net.contacts[e].b
@@ -420,7 +422,8 @@ fn World.fill_blocks(w: World, mut blocks: Vec<Block>, color: u32, from: u64, to
         let b = w.state_index(nb)
         let last = blocks.len() - 1
         if w.contacts[e].restitution > 0.0 { any_bounce = true }
-        blocks[last].set(lane, e, w.contacts[e], a, b, w.bodies[na], w.bodies[nb], if a == 0 || b == 0 { pace.hard } else { pace.soft })
+        blocks[last].set(lane, e, w.contacts[e], a, b, w.inverses[na], w.inverses[nb], if a == 0 || b == 0 { pace.hard } else { pace.soft })
+        if w.contacts[e].restitution > 0.0 || (w.contacts[e].flags & HIT_EVENTS) != 0 { blocks[last].hear(lane, w.contacts[e], w.bodies[na], w.bodies[nb]) }
         if lane == per - 1 || k == to - 1 { blocks[last].finish() }
     }
     any_bounce

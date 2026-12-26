@@ -226,6 +226,8 @@ pub struct World {
     priv net: physics.Net
     priv body_slots: physics.Slots
     priv bodies: Vec<Body>
+    /// `inv` of each body again, close together for the contact solver.
+    priv inverses: Vec<Inverse>
     priv body_rows: Vec<BodyRow>
     priv shape_slots: physics.Slots
     priv shapes: Vec<ShapeRow>
@@ -266,7 +268,7 @@ pub fn World.new(def: WorldDef) -> World {
     World {
         def: def
         events: Events { begins: [], ends: [], hits: [], sensor_begins: [], sensor_ends: [], fell_asleep: [] }
-        net: physics.Net.new(), body_slots: physics.Slots.new(), bodies: [], body_rows: [], shape_slots: physics.Slots.new(),
+        net: physics.Net.new(), body_slots: physics.Slots.new(), bodies: [], inverses: [], body_rows: [], shape_slots: physics.Slots.new(),
         shapes: [], boxes: [], rounds: physics.Pool.new(), polygons: physics.Pool.new(), links: physics.Pool.new(),
         trees: [physics.Tree.new(), physics.Tree.new(), physics.Tree.new()], duos: [], keys: [], spare_keys: [], contact_slots: physics.Slots.new(),
         contacts: [], pairs: physics.Pairs.new(), joint_slots: physics.Slots.new(), joints: [], joint_steps: [], sensors: [],
@@ -296,11 +298,13 @@ pub fn World.add_body(mut w: World, def: BodyDef) -> physics.BodyId fails { phys
     let i = w.body_slots.take()
     if i == w.bodies.len() {
         w.bodies.push(Body {})
+        w.inverses.push(Inverse {})
         w.body_rows.push(BodyRow {})
     }
     let is_static = def.kind is .Static
     let flags = (if def.fixed_rotation { FIXED_ROTATION } else { 0 }) | (if def.is_bullet { BULLET } else { 0 })
     let q = def.pose.q.unit()
+    w.inverses[i] = Inverse {}
     w.bodies[i] = Body {
         pose: Pose { p: def.pose.p, q: q }, center: def.pose.p, c0: def.pose.p, q0: q,
         v: if is_static { math.Vec2.ZERO } else { def.velocity }, w: if is_static { 0.0 } else { def.spin },
@@ -568,6 +572,7 @@ fn World.update_mass(mut w: World, b: u32) {
         i = w.shapes[i].next
     }
     w.bodies[b] = body
+    w.inverses[b] = body.inv
     w.body_rows[b] = row
 }
 
@@ -841,7 +846,7 @@ pub fn World.bytes(w: World) -> u64 {
     let sum = w.net.bytes() + w.pairs.bytes() + w.trees[0].bytes() + w.trees[1].bytes() + w.trees[2].bytes()
     sum += (w.body_slots.gens.cap() + w.body_slots.free.cap() + w.shape_slots.gens.cap() + w.shape_slots.free.cap()) * 4
     sum += (w.contact_slots.gens.cap() + w.contact_slots.free.cap() + w.joint_slots.gens.cap() + w.joint_slots.free.cap()) * 4
-    sum += w.bodies.cap() * std.mem.size_of<Body>() + w.body_rows.cap() * std.mem.size_of<BodyRow>()
+    sum += w.bodies.cap() * std.mem.size_of<Body>() + w.body_rows.cap() * std.mem.size_of<BodyRow>() + w.inverses.cap() * std.mem.size_of<Inverse>()
     sum += w.shapes.cap() * std.mem.size_of<ShapeRow>() + w.boxes.cap() * std.mem.size_of<Aabb>()
     sum += w.rounds.bytes() + w.polygons.bytes() + w.links.bytes()
     sum += w.contacts.cap() * std.mem.size_of<Contact>() + w.joints.cap() * std.mem.size_of<Joint>()

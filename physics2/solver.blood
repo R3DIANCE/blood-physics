@@ -16,37 +16,44 @@ struct State {
 /// eight bodies with eight instructions. State 0 stands for every static body.
 @inline(always)
 fn open<F: physics.Field>(on: F, st: [[f32; 8]], i: u64) -> State {
-    let m = physics.store(on.row(st, i))
+    let m = on.row(st, i)
     State { v: vec(m[0], m[1]), w: m[2], dp: vec(m[4], m[5]), dq: Rot { c: m[6], s: m[7] } }
 }
 @inline(always)
-fn close<F: physics.Field>(on: F, mut st: [[f32; 8]], i: u64, s: State) { on.set_row(mut st, i, physics.load(s.numbers())) }
+fn close<F: physics.Field>(on: F, mut st: [[f32; 8]], i: u64, s: State) { on.set_row(mut st, i, s.numbers()) }
 @inline(always)
 fn State.numbers(s: State) -> [f32; 8] { [s.v.x, s.v.y, s.w, 0.0, s.dp.x, s.dp.y, s.dq.c, s.dq.s] }
 
+/// Eight states, one coordinate each.
+@derive(Copy)
+struct Rows {
+    vx: simd<f32, 8>
+    vy: simd<f32, 8>
+    w: simd<f32, 8>
+    dx: simd<f32, 8>
+    dy: simd<f32, 8>
+    c: simd<f32, 8>
+    s: simd<f32, 8>
+}
+
 @inline(always)
-fn gather<F: physics.Field>(on: F, st: [[f32; 8]], i: [u32; 8]) -> physics.Rows {
-    physics.Rows {
-        r0: on.row(st, i[0].to_u64()), r1: on.row(st, i[1].to_u64()), r2: on.row(st, i[2].to_u64()), r3: on.row(st, i[3].to_u64()),
-        r4: on.row(st, i[4].to_u64()), r5: on.row(st, i[5].to_u64()), r6: on.row(st, i[6].to_u64()), r7: on.row(st, i[7].to_u64()),
-    }.turned(false)
+fn rows_of(i: [u32; 8]) -> [u64; 8] { [i[0].to_u64(), i[1].to_u64(), i[2].to_u64(), i[3].to_u64(), i[4].to_u64(), i[5].to_u64(), i[6].to_u64(), i[7].to_u64()] }
+
+@inline(always)
+fn gather<F: physics.Field>(on: F, st: [[f32; 8]], i: [u32; 8]) -> Rows {
+    let v = physics.gather(on, st, rows_of(i), 0)
+    let p = physics.gather(on, st, rows_of(i), 1)
+    Rows { vx: v.c0, vy: v.c1, w: v.c2, dx: p.c0, dy: p.c1, c: p.c2, s: p.c3 }
 }
 
 /// Contacts change velocities only, the first four numbers.
 @inline(always)
-fn scatter<F: physics.Field>(on: F, mut st: [[f32; 8]], i: [u32; 8], m: physics.Rows) {
-    let t = m.turned(false)
-    on.set_row4(mut st, i[0].to_u64(), t.r0)
-    on.set_row4(mut st, i[1].to_u64(), t.r1)
-    on.set_row4(mut st, i[2].to_u64(), t.r2)
-    on.set_row4(mut st, i[3].to_u64(), t.r3)
-    on.set_row4(mut st, i[4].to_u64(), t.r4)
-    on.set_row4(mut st, i[5].to_u64(), t.r5)
-    on.set_row4(mut st, i[6].to_u64(), t.r6)
-    on.set_row4(mut st, i[7].to_u64(), t.r7)
+fn scatter<F: physics.Field>(on: F, mut st: [[f32; 8]], i: [u32; 8], m: Rows) {
+    physics.scatter(on, mut st, rows_of(i), 0, physics.Columns { c0: m.vx, c1: m.vy, c2: m.w, c3: physics.wide(0.0) })
 }
 
 const NIL: [f32; 8] = [0.0; 8]
+const EMPTY: Block = Block {}
 
 fn push_state(mut rows: Vec<[f32; 8]>, s: State) { rows.push(s.numbers()) }
 
@@ -94,16 +101,16 @@ struct Block {
 
 /// Copies one contact into a lane. [[Block.finish]] works out the rest for all eight at once.
 @inline(always)
-fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ba: Body, bb: Body, soft: physics.Soft) {
+fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ia: Inverse, ib: Inverse, soft: physics.Soft) {
     k.contact[i] = e
     k.a[i] = a
     k.b[i] = b
     k.nx[i] = c.normal.x
     k.ny[i] = c.normal.y
-    k.ma[i] = ba.inv.mass
-    k.ia[i] = ba.inv.inertia
-    k.mb[i] = bb.inv.mass
-    k.ib[i] = bb.inv.inertia
+    k.ma[i] = ia.mass
+    k.ia[i] = ia.inertia
+    k.mb[i] = ib.mass
+    k.ib[i] = ib.inertia
     k.bias[i] = soft.bias * soft.mass
     k.soft_mass[i] = soft.mass
     k.soft_impulse[i] = soft.impulse
@@ -112,7 +119,6 @@ fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ba: Body,
     k.belt[i] = c.belt
     k.rolling[i] = c.rolling
     k.rolling_impulse[i] = c.rolling_impulse
-    let is_heard = c.restitution > 0.0 || (c.flags & HIT_EVENTS) != 0
     for j in 0..c.n {
         let p = c.p[j]
         k.p[j].ax[i] = p.ra.x
@@ -124,12 +130,16 @@ fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ba: Body,
         k.p[j].normal_mass[i] = 1.0
         k.p[j].normal[i] = p.normal
         k.p[j].tangent[i] = p.tangent
-        if is_heard {
-            // State 0 is at rest, whatever a body that sleeps last did.
-            let va = if a == 0 { math.Vec2.ZERO } else { ba.v.plus(spin(ba.w, p.ra)) }
-            let vb = if b == 0 { math.Vec2.ZERO } else { bb.v.plus(spin(bb.w, p.rb)) }
-            k.p[j].speed[i] = vb.minus(va).dotted(c.normal)
-        }
+    }
+}
+
+/// How fast the points of a contact close, for bouncing and hit events.
+fn Block.hear(mut k: Block, i: u64, c: Contact, ba: Body, bb: Body) {
+    for j in 0..c.n {
+        // State 0 is at rest, whatever a body that sleeps last did.
+        let va = if k.a[i] == 0 { math.Vec2.ZERO } else { ba.v.plus(spin(ba.w, c.p[j].ra)) }
+        let vb = if k.b[i] == 0 { math.Vec2.ZERO } else { bb.v.plus(spin(bb.w, c.p[j].rb)) }
+        k.p[j].speed[i] = vb.minus(va).dotted(c.normal)
     }
 }
 
@@ -175,16 +185,16 @@ fn warm_start<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]]) {
             cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + pn)
             let px = physics.plus(pn * nx, pt, ny)
             let py = physics.minus(pn * ny, pt, nx)
-            a.r0 = physics.minus(a.r0, ma, px)
-            a.r1 = physics.minus(a.r1, ma, py)
-            a.r2 = physics.minus(a.r2, ia, physics.minus(physics.load(cs[i].p[j].ax) * py, physics.load(cs[i].p[j].ay), px))
-            b.r0 = physics.plus(b.r0, mb, px)
-            b.r1 = physics.plus(b.r1, mb, py)
-            b.r2 = physics.plus(b.r2, ib, physics.minus(physics.load(cs[i].p[j].bx) * py, physics.load(cs[i].p[j].by), px))
+            a.vx = physics.minus(a.vx, ma, px)
+            a.vy = physics.minus(a.vy, ma, py)
+            a.w = physics.minus(a.w, ia, physics.minus(physics.load(cs[i].p[j].ax) * py, physics.load(cs[i].p[j].ay), px))
+            b.vx = physics.plus(b.vx, mb, px)
+            b.vy = physics.plus(b.vy, mb, py)
+            b.w = physics.plus(b.w, ib, physics.minus(physics.load(cs[i].p[j].bx) * py, physics.load(cs[i].p[j].by), px))
         }
         let roll = physics.load(cs[i].rolling_impulse)
-        a.r2 = a.r2 - ia * roll
-        b.r2 = b.r2 + ib * roll
+        a.w = a.w - ia * roll
+        b.w = b.w + ib * roll
         scatter(on, mut st, cs[i].a, a)
         scatter(on, mut st, cs[i].b, b)
     }
@@ -192,13 +202,13 @@ fn warm_start<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]]) {
 
 /// The present gap of a point.
 @inline(always)
-fn gap_now(p: BlockPoint, a: physics.Rows, b: physics.Rows, nx: simd<f32, 8>, ny: simd<f32, 8>) -> simd<f32, 8> {
+fn gap_now(p: BlockPoint, a: Rows, b: Rows, nx: simd<f32, 8>, ny: simd<f32, 8>) -> simd<f32, 8> {
     let ax = physics.load(p.ax)
     let ay = physics.load(p.ay)
     let bx = physics.load(p.bx)
     let by = physics.load(p.by)
-    let x = (b.r4 - a.r4) + (physics.minus(b.r6 * bx, b.r7, by) - physics.minus(a.r6 * ax, a.r7, ay))
-    let y = (b.r5 - a.r5) + (physics.plus(b.r7 * bx, b.r6, by) - physics.plus(a.r7 * ax, a.r6, ay))
+    let x = (b.dx - a.dx) + (physics.minus(b.c * bx, b.s, by) - physics.minus(a.c * ax, a.s, ay))
+    let y = (b.dy - a.dy) + (physics.plus(b.s * bx, b.c, by) - physics.plus(a.s * ax, a.c, ay))
     physics.plus(physics.plus(physics.load(p.gap), x, nx), y, ny)
 }
 
@@ -228,18 +238,18 @@ fn push_apart<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]], inv_
             let k = physics.where_above(s, zero, soft_impulse)
             let na = physics.minus(physics.load(cs[i].p[j].ax) * ny, physics.load(cs[i].p[j].ay), nx)
             let nb = physics.minus(physics.load(cs[i].p[j].bx) * ny, physics.load(cs[i].p[j].by), nx)
-            let vn = physics.plus(physics.plus(physics.minus(b.r2 * nb, a.r2, na), b.r1 - a.r1, ny), b.r0 - a.r0, nx)
+            let vn = physics.plus(physics.plus(physics.minus(b.w * nb, a.w, na), b.vy - a.vy, ny), b.vx - a.vx, nx)
             let old = physics.load(cs[i].p[j].normal)
             let new = physics.minus(physics.minus(old, k, old), physics.load(cs[i].p[j].normal_mass), physics.plus(push, m, vn)).max(zero)
             let d = new - old
             cs[i].p[j].normal = physics.store(new)
             cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + d)
-            a.r0 = physics.minus(a.r0, ma * d, nx)
-            a.r1 = physics.minus(a.r1, ma * d, ny)
-            a.r2 = physics.minus(a.r2, ia * d, na)
-            b.r0 = physics.plus(b.r0, mb * d, nx)
-            b.r1 = physics.plus(b.r1, mb * d, ny)
-            b.r2 = physics.plus(b.r2, ib * d, nb)
+            a.vx = physics.minus(a.vx, ma * d, nx)
+            a.vy = physics.minus(a.vy, ma * d, ny)
+            a.w = physics.minus(a.w, ia * d, na)
+            b.vx = physics.plus(b.vx, mb * d, nx)
+            b.vy = physics.plus(b.vy, mb * d, ny)
+            b.w = physics.plus(b.w, ib * d, nb)
         }
         scatter(on, mut st, cs[i].a, a)
         scatter(on, mut st, cs[i].b, b)
@@ -265,44 +275,44 @@ fn relax<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]], inv_h: f3
             let push = s.max(zero) * rate
             let na = physics.minus(physics.load(cs[i].p[j].ax) * ny, physics.load(cs[i].p[j].ay), nx)
             let nb = physics.minus(physics.load(cs[i].p[j].bx) * ny, physics.load(cs[i].p[j].by), nx)
-            let vn = physics.plus(physics.plus(physics.minus(b.r2 * nb, a.r2, na), b.r1 - a.r1, ny), b.r0 - a.r0, nx)
+            let vn = physics.plus(physics.plus(physics.minus(b.w * nb, a.w, na), b.vy - a.vy, ny), b.vx - a.vx, nx)
             let old = physics.load(cs[i].p[j].normal)
             let new = physics.minus(old, physics.load(cs[i].p[j].normal_mass), vn + push).max(zero)
             let d = new - old
             sum = sum + new
             cs[i].p[j].normal = physics.store(new)
             cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + d)
-            a.r0 = physics.minus(a.r0, ma * d, nx)
-            a.r1 = physics.minus(a.r1, ma * d, ny)
-            a.r2 = physics.minus(a.r2, ia * d, na)
-            b.r0 = physics.plus(b.r0, mb * d, nx)
-            b.r1 = physics.plus(b.r1, mb * d, ny)
-            b.r2 = physics.plus(b.r2, ib * d, nb)
+            a.vx = physics.minus(a.vx, ma * d, nx)
+            a.vy = physics.minus(a.vy, ma * d, ny)
+            a.w = physics.minus(a.w, ia * d, na)
+            b.vx = physics.plus(b.vx, mb * d, nx)
+            b.vy = physics.plus(b.vy, mb * d, ny)
+            b.w = physics.plus(b.w, ib * d, nb)
         }
         let roll_old = physics.load(cs[i].rolling_impulse)
         let roll_most = physics.load(cs[i].rolling) * sum
-        let roll = (roll_old - physics.load(cs[i].rolling_mass) * (b.r2 - a.r2)).min(roll_most).max(zero - roll_most)
+        let roll = (roll_old - physics.load(cs[i].rolling_mass) * (b.w - a.w)).min(roll_most).max(zero - roll_most)
         cs[i].rolling_impulse = physics.store(roll)
-        a.r2 = a.r2 - ia * (roll - roll_old)
-        b.r2 = b.r2 + ib * (roll - roll_old)
+        a.w = a.w - ia * (roll - roll_old)
+        b.w = b.w + ib * (roll - roll_old)
         let friction = physics.load(cs[i].friction)
         let belt = physics.load(cs[i].belt)
         for j in 0..2u64 {
             // The tangent is the normal turned right: (ny, -nx).
             let ta = zero - physics.plus(physics.load(cs[i].p[j].ax) * nx, physics.load(cs[i].p[j].ay), ny)
             let tb = zero - physics.plus(physics.load(cs[i].p[j].bx) * nx, physics.load(cs[i].p[j].by), ny)
-            let vt = physics.plus(physics.minus(physics.minus(b.r2 * tb, a.r2, ta), b.r1 - a.r1, nx), b.r0 - a.r0, ny) - belt
+            let vt = physics.plus(physics.minus(physics.minus(b.w * tb, a.w, ta), b.vy - a.vy, nx), b.vx - a.vx, ny) - belt
             let most = friction * physics.load(cs[i].p[j].normal)
             let old = physics.load(cs[i].p[j].tangent)
             let new = physics.minus(old, physics.load(cs[i].p[j].tangent_mass), vt).min(most).max(zero - most)
             let d = new - old
             cs[i].p[j].tangent = physics.store(new)
-            a.r0 = physics.minus(a.r0, ma * d, ny)
-            a.r1 = physics.plus(a.r1, ma * d, nx)
-            a.r2 = physics.minus(a.r2, ia * d, ta)
-            b.r0 = physics.plus(b.r0, mb * d, ny)
-            b.r1 = physics.minus(b.r1, mb * d, nx)
-            b.r2 = physics.plus(b.r2, ib * d, tb)
+            a.vx = physics.minus(a.vx, ma * d, ny)
+            a.vy = physics.plus(a.vy, ma * d, nx)
+            a.w = physics.minus(a.w, ia * d, ta)
+            b.vx = physics.plus(b.vx, mb * d, ny)
+            b.vy = physics.minus(b.vy, mb * d, nx)
+            b.w = physics.plus(b.w, ib * d, tb)
         }
         scatter(on, mut st, cs[i].a, a)
         scatter(on, mut st, cs[i].b, b)
@@ -339,7 +349,7 @@ fn bounce<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]], inv_h: f
             let aim = std.simd.f32x8.select(is_armed, e * speed, gap_now(cs[i].p[j], a, b, nx, ny).max(zero) * rate)
             let na = physics.minus(physics.load(cs[i].p[j].ax) * ny, physics.load(cs[i].p[j].ay), nx)
             let nb = physics.minus(physics.load(cs[i].p[j].bx) * ny, physics.load(cs[i].p[j].by), nx)
-            let vn = physics.plus(physics.plus(physics.minus(b.r2 * nb, a.r2, na), b.r1 - a.r1, ny), b.r0 - a.r0, nx)
+            let vn = physics.plus(physics.plus(physics.minus(b.w * nb, a.w, na), b.vy - a.vy, ny), b.vx - a.vx, nx)
             let mass = physics.load(cs[i].p[j].normal_mass)
             let old = physics.load(cs[i].p[j].normal)
             let d = (old - mass * (vn + aim)).max(zero) - old
@@ -350,12 +360,12 @@ fn bounce<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]], inv_h: f
             cs[i].p[j].normal = physics.store(old + d)
             cs[i].p[j].total = physics.store(total + d)
             cs[i].p[j].bounce = physics.store(physics.where_above(e, bounced + d - stop, bounced))
-            a.r0 = physics.minus(a.r0, ma * d, nx)
-            a.r1 = physics.minus(a.r1, ma * d, ny)
-            a.r2 = physics.minus(a.r2, ia * d, na)
-            b.r0 = physics.plus(b.r0, mb * d, nx)
-            b.r1 = physics.plus(b.r1, mb * d, ny)
-            b.r2 = physics.plus(b.r2, ib * d, nb)
+            a.vx = physics.minus(a.vx, ma * d, nx)
+            a.vy = physics.minus(a.vy, ma * d, ny)
+            a.w = physics.minus(a.w, ia * d, na)
+            b.vx = physics.plus(b.vx, mb * d, nx)
+            b.vy = physics.plus(b.vy, mb * d, ny)
+            b.w = physics.plus(b.w, ib * d, nb)
         }
         scatter(on, mut st, cs[i].a, a)
         scatter(on, mut st, cs[i].b, b)

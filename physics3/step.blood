@@ -301,6 +301,8 @@ fn World.settle_touches(mut w: World) {
         if g.touching > 0 { w.events.begins.push(w.shape_pair(c)) } else { w.events.ends.push(w.shape_pair(c)) }
     }
     for k in 0..w.gone.len() { w.drop_contact(w.gone[k], false) }
+    // One colour in each step is enough, since the order lasts.
+    w.net.tidy_color(w.count % physics.OVERFLOW, mut w.keys, mut w.spare_keys)
 }
 
 /// Counts the patches of a ground that touch.
@@ -494,7 +496,7 @@ fn World.fill_blocks(w: World, mut blocks: Vec<Block>, color: u32, from: u64, to
     let per = per_block(color)
     for k in from..to {
         let lane = (k - from) % per
-        if lane == 0 { blocks.push(Block {}) }
+        if lane == 0 { blocks.push(EMPTY) }
         let e = w.net.colors[color][k]
         let na = w.net.contacts[e].a
         let nb = w.net.contacts[e].b

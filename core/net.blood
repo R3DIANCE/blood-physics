@@ -610,3 +610,28 @@ pub fn Net.bytes(n: Net) -> u64 {
 /// The next body of the same island, or `NONE`.
 @inline(always)
 pub fn Net.next_of(n: Net, i: u32) -> u32 { n.nodes[i].next }
+
+/// Puts the contacts of a colour into the order of their bodies in `awake`. They are solved in any
+/// order with the same result, but in this one a thread meets the bodies in its cache again.
+pub fn Net.tidy_color(mut n: Net, color: u32, mut keys: Vec<u64>, mut spare: Vec<u64>) {
+    keys.clear()
+    let is_sorted = true
+    let last: u64 = 0
+    for k in 0..n.colors[color].len() {
+        let e = n.colors[color][k]
+        let a = n.nodes[n.contacts[e].a]
+        let b = n.nodes[n.contacts[e].b]
+        let at = if a.kind is .Dynamic && (!(b.kind is .Dynamic) || a.awake < b.awake) { a.awake } else { b.awake }
+        let key = (at.to_u64() << 32) | e.to_u64()
+        is_sorted = is_sorted && key >= last
+        last = key
+        keys.push(key)
+    }
+    if is_sorted { return }
+    sort_keys(mut keys, mut spare)
+    for k in 0..keys.len() {
+        let e = (keys[k] & 0xFFFF_FFFF).to_u32()
+        n.colors[color][k] = e
+        n.contacts[e].slot = k.to_u32()
+    }
+}
