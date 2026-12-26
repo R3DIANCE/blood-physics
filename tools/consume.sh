@@ -16,18 +16,27 @@ program() {
     on { text = text $0 "\n"; if ($0 ~ /^fn main\(/) main = 1 }' "$1"
 }
 
-for p in physics2 physics3; do
+# Each package without threads, in a project that grants nothing but output, and with them.
+for p in physics2 physics3 threads2 threads3; do
+  case $p in
+    threads*) caps='.Stdio, .Scheduler'; of=physics${p#threads}; readmes="$p/README.md" ;;
+    *) caps=.Stdio; of=; readmes="$p/README.md" ;;
+  esac
+  [ $p != threads2 ] || readmes="$readmes README.md"
   mkdir -p "$dir/$p" && cd "$dir/$p"
-  printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n    caps: [.Stdio, .Scheduler]\n}\n' > package.blood
+  printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n    caps: [%s]\n}\n' "$caps" > package.blood
   echo 'fn main() {}' > main.blood
-  "$blood" pkg add "$repo" --rev="$sha" --path="$p"
+  if [ "$of" ]; then
+    "$blood" pkg add "$repo" --rev="$sha" --path="$of"
+    "$blood" pkg add "$repo" --rev="$sha" --path="$p" --caps=Scheduler
+  else
+    "$blood" pkg add "$repo" --rev="$sha" --path="$p"
+  fi
   "$blood" pkg add "$repo" --rev="$sha" --path=core --name=physics
   "$blood" pkg add math
   grep -q "$sha" package.blood
   "$blood" check
   echo "ok $p"
-  readmes=$p/README.md
-  [ $p = physics3 ] || readmes="$readmes README.md"
   for readme in $readmes; do
     n=1
     while program "$here/$readme" $n > main.blood && [ -s main.blood ]; do

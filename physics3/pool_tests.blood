@@ -1,0 +1,25 @@
+/// The layer of `threads3`, which these tests cannot depend on.
+namespace physics3
+
+layer Pool: Hands needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.tasks.Tasks.width() }
+    fn searches(w: World, crew: Crew, job: Job, mut items: [physics.Search]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics.Search]| { w.do_searches(crew, job, i, mut c) })
+    }
+    fn contacts(w: World, crew: Crew, job: Job, mut items: [Contact]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [Contact]| { w.do_contacts(crew, job, i, mut c) })
+    }
+    fn joints(w: World, crew: Crew, job: Job, mut items: [Joint]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [Joint]| { w.do_joints(crew, job, i, mut c) })
+    }
+    fn bodies(w: World, crew: Crew, job: Job, mut items: [Body]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [Body]| { w.do_bodies(crew, job, i, mut c) })
+    }
+    fn boxes(w: World, crew: Crew, job: Job, mut items: [Aabb]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [Aabb]| { w.do_boxes(crew, job, i, mut c) })
+    }
+    fn ways(w: World, crew: Crew, job: Job, mut items: [Way]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [Way]| { w.do_ways(crew, job, i, mut c) })
+    }
+    fn relay(w: World, s: Shift, workers: u64) { std.tasks.parallel_for(workers, |me: u64| { w.help(s, me) }) }
+}

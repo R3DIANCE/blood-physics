@@ -94,7 +94,7 @@ struct Load {
 }
 
 @derive(Copy)
-struct Joint {
+pub struct Joint {
     def: JointDef = JointDef {}
     load: Load = Load {}
     /// The load of the last step.

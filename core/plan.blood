@@ -137,15 +137,15 @@ pub fn Plan.bytes(p: Plan) -> u64 {
     (p.bodies.cap() + p.joints.cap() + p.contacts.cap()) * std.mem.size_of<Span>() + p.stages.cap() * 16 + p.phases.cap() + p.claims.cap() * 8
 }
 
-/// The size of the pieces in which `workers` threads share `n` things with `par_for_chunks_mut`.
-/// That uses as many threads as there are, so fewer are had by giving out fewer pieces.
-pub fn share(n: u64, workers: u64) -> u64 needs { std.tasks.Tasks } {
-    let pieces = if std.tasks.Tasks.width() > workers { workers } else { 4 * workers }
+/// The size of the pieces in which `workers` of `width` threads share `n` things. All threads take
+/// pieces, so fewer are had by giving out fewer pieces.
+pub fn share(n: u64, workers: u64, width: u64) -> u64 {
+    let pieces = if width > workers { workers } else { 4 * workers }
     if n == 0 { 1 } else { (n + pieces - 1) / pieces }
 }
 
 /// [[share]] for going through slots, where a small piece is not worth handing over.
-pub fn piece(n: u64, workers: u64) -> u64 needs { std.tasks.Tasks } {
-    let size = share(n, workers)
+pub fn piece(n: u64, workers: u64, width: u64) -> u64 {
+    let size = share(n, workers, width)
     if size < 32 { 32 } else { size }
 }

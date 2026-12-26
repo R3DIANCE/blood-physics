@@ -3,11 +3,47 @@
 /// Erin Catto (MIT); see THIRD_PARTY.md.
 namespace physics3
 
+/// Several threads at work. The packages of this repository have no access to threads, so they ask
+/// for this; the package `threads3` has the layer `threads3.Pool`, which uses `std.tasks`. A layer of
+/// your own calls the function named at each operation for all of the work, on as many threads as
+/// it likes, and returns when that is done.
+pub service Hands {
+    /// How many threads there are.
+    fn width() -> u64
+    /// [[World.do_searches]] for every piece of `job.size` items, counted from 0.
+    fn searches(w: World, crew: Crew, job: Job, mut items: [physics.Search])
+    /// [[World.do_contacts]] for every piece.
+    fn contacts(w: World, crew: Crew, job: Job, mut items: [Contact])
+    /// [[World.do_joints]] for every piece.
+    fn joints(w: World, crew: Crew, job: Job, mut items: [Joint])
+    /// [[World.do_bodies]] for every piece.
+    fn bodies(w: World, crew: Crew, job: Job, mut items: [Body])
+    /// [[World.do_boxes]] for every piece.
+    fn boxes(w: World, crew: Crew, job: Job, mut items: [Aabb])
+    /// [[World.do_ways]] for every piece.
+    fn ways(w: World, crew: Crew, job: Job, mut items: [Way])
+    /// [[World.help]] for each number from 0 up to `workers`. All of them may run at the same time, but
+    /// need not.
+    fn relay(w: World, s: Shift, workers: u64)
+}
+
+/// What there is to do with the items of one kind.
+@derive(Copy)
+pub struct Job {
+    /// How many items make a piece; the last one may have fewer.
+    pub size: u64
+    /// What is done where there are two possibilities.
+    second: bool = false
+    /// The time of the step, or for joints one over that of a substep.
+    dt: f32 = 0.0
+}
+
 /// What a step on several threads needs besides the world. Keep it from step to step, so that its
 /// memory is used again; it holds nothing about the world, so one crew can serve several worlds in
 /// turn.
 pub struct Crew {
     priv workers: u64
+    priv width: u64
     priv plan: physics.Plan
     /// The bodies' states, see [[physics.Window]].
     priv cells: Vec<std.sync.Atomic<u64>>
@@ -23,6 +59,17 @@ pub struct Crew {
     pub least: u64
 }
 
+/// The solver's work of one step, for [[World.help]].
+pub struct Shift {
+    plan: physics.Plan
+    relay: physics.Relay
+    pace: Pace
+    cells: Vec<std.sync.Atomic<u64>>
+    drives: Vec<std.sync.Mutex<Vec<Drive>>>
+    joints: Vec<std.sync.Mutex<Vec<JointStep>>>
+    contacts: Vec<std.sync.Mutex<Pack>>
+}
+
 /// The contacts of one unit.
 struct Pack {
     blocks: Vec<Block>
@@ -32,7 +79,7 @@ struct Pack {
 }
 
 /// A fast body on its way.
-struct Way {
+pub struct Way {
     body: Body
     found: Vec<u32>
 }
@@ -41,7 +88,7 @@ struct Way {
 /// processor has cores makes steps slower.
 pub fn Crew.new(workers: u64) -> Crew {
     let n = if workers < 1 { 1 } else if workers > 64 { 64 } else { workers }
-    Crew { workers: n, plan: physics.Plan.new(), cells: [], marks: [], drives: [], joints: [], contacts: [], searches: [], sweeps: [], least: 4096 }
+    Crew { workers: n, width: 1, plan: physics.Plan.new(), cells: [], marks: [], drives: [], joints: [], contacts: [], searches: [], sweeps: [], least: 4096 }
 }
 
 pub fn Crew.workers(c: Crew) -> u64 { c.workers }
@@ -58,11 +105,13 @@ pub fn Crew.bytes(c: Crew) -> u64 {
 }
 
 /// [[World.step]] on the threads of `crew`. The world afterwards is the same to the last bit,
-/// whatever the number of threads. Needs `provide { std.tasks.PoolTasks }`.
-pub fn World.step_with(mut w: World, mut crew: Crew, dt: f32) -> bool needs { std.tasks.Tasks } {
+/// whatever the number of threads. With the package `threads3`:
+/// `provide { std.tasks.PoolTasks, threads3.Pool } { .. }` around the loop that steps.
+pub fn World.step_with(mut w: World, mut crew: Crew, dt: f32) -> bool needs { Hands } {
     let work = w.net.awake.len() + w.net.active_contacts.len() + w.net.active_joints.len()
     if crew.workers < 2 || work < crew.least { return w.step(dt) }
     if !w.begin_step(dt) { return false }
+    crew.width = Hands.width()
     w.find_pairs_with(mut crew)
     w.collide_with(mut crew)
     w.solve_with(mut crew, dt)
@@ -76,60 +125,66 @@ pub fn World.step_with(mut w: World, mut crew: Crew, dt: f32) -> bool needs { st
 @inline(always)
 fn Crew.few(c: Crew) -> u64 { if c.least < 256 { c.least } else { 256 } }
 
+@inline(always)
+fn Crew.share(c: Crew, n: u64) -> u64 { physics.share(n, c.workers, c.width) }
+@inline(always)
+fn Crew.piece(c: Crew, n: u64) -> u64 { physics.piece(n, c.workers, c.width) }
+
 fn Crew.need_marks(mut c: Crew, n: u64) {
     while c.marks.len() < n { c.marks.push(std.sync.Atomic.new(0u64)) }
 }
 
 /// [[World.find_pairs]] in pieces. The new pairs are sorted afterwards, so it does not matter who
 /// found them.
-fn World.find_pairs_with(mut w: World, mut crew: Crew) needs { std.tasks.Tasks } {
+fn World.find_pairs_with(mut w: World, mut crew: Crew) needs { Hands } {
     if w.trees[2].len() < crew.few() || !w.trees[2].is_fresh() { w.find_pairs(); return }
     let n = physics.cut_search<Aabb>(w.trees, mut crew.searches, 16 * crew.workers)
-    let size = physics.share(n, crew.workers)
-    w.search_all(mut crew.searches[0..n], size)
+    let searches = std.mem.take(mut crew.searches)
+    Hands.searches(w, crew, Job { size: crew.share(n) }, mut searches[0..n])
+    crew.searches = move searches
     for t in 0..3u64 { w.trees[t].settle(mut w.duos) }
     w.keys.clear()
     for k in 0..n { for key in crew.searches[k].out { w.keys.push(key) } }
     w.add_contacts()
 }
 
-fn World.search_all(w: World, mut searches: [physics.Search], size: u64) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut searches, size, |_i: u64, mut c: [physics.Search]| {
-        for k in 0..c.len() {
-            c[k].run<Aabb>(w.trees)
-            let n: u64 = 0
-            for j in 0..c[k].out.len() {
-                let key = c[k].out[j]
-                if !w.may_touch(key) { continue }
-                c[k].out[n] = key
-                n += 1
-            }
-            c[k].out.truncate(n)
+/// Runs some of the searches.
+pub fn World.do_searches(w: World, _: Crew, _: Job, _: u64, mut c: [physics.Search]) {
+    for k in 0..c.len() {
+        c[k].run<Aabb>(w.trees)
+        let n: u64 = 0
+        for j in 0..c[k].out.len() {
+            let key = c[k].out[j]
+            if !w.may_touch(key) { continue }
+            c[k].out[n] = key
+            n += 1
         }
-    })
+        c[k].out.truncate(n)
+    }
 }
 
 /// [[World.sweep_fast]] in pieces. Only what sweeps against static shapes alone can go side by side.
-fn World.sweep_with(mut w: World, mut crew: Crew, dt: f32) needs { std.tasks.Tasks } {
+fn World.sweep_with(mut w: World, mut crew: Crew, dt: f32) needs { Hands } {
     let n = w.fast.len()
     if n * 8 < crew.few() || n == 0 { w.sweep_fast(dt); return }
     while crew.sweeps.len() < n { crew.sweeps.push(Way { body: Body {}, found: [] }) }
-    let size = physics.share(n, crew.workers)
-    w.sweep_all(mut crew.sweeps[0..n], size, dt)
+    let sweeps = std.mem.take(mut crew.sweeps)
+    Hands.ways(w, crew, Job { size: crew.share(n), dt: dt }, mut sweeps[0..n])
     // [[World.finish_with]] left marks for all awake bodies unless it did them one by one.
     let in_pieces = w.net.awake.len() >= crew.few() && w.net.awake.len() * 4 >= w.bodies.len()
-    let marks = crew.marks[0..]
     for k in 0..n {
         let i = w.fast[k]
         if (w.bodies[i].flags & BULLET) != 0 { continue }
-        w.bodies[i] = crew.sweeps[k].body
+        let marks = crew.marks[0..]
+        w.bodies[i] = sweeps[k].body
         if in_pieces { marks[w.net.nodes[i].awake].store(SWEPT, .Relaxed) } else { w.fit_boxes(i) }
     }
+    crew.sweeps = move sweeps
     if in_pieces {
         let boxes = std.mem.take(mut w.boxes)
-        size = physics.piece(boxes.len(), crew.workers)
-        w.fit_all(mut boxes[0..], size, crew.marks[0..], true)
+        Hands.boxes(w, crew, Job { size: crew.piece(boxes.len()), second: true }, mut boxes[0..])
         w.boxes = move boxes
+        let marks = crew.marks[0..]
         for k in 0..n {
             let i = w.fast[k]
             if marks[w.net.nodes[i].awake].load(.Relaxed) == SWEPT | GREW { w.grow_trees(i) }
@@ -138,19 +193,18 @@ fn World.sweep_with(mut w: World, mut crew: Crew, dt: f32) needs { std.tasks.Tas
     w.sweep_bullets(dt)
 }
 
-fn World.sweep_all(w: World, mut sweeps: [Way], size: u64, dt: f32) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut sweeps, size, |at: u64, mut c: [Way]| {
-        for k in 0..c.len() {
-            let i = w.fast[at * size + k]
-            if (w.bodies[i].flags & BULLET) != 0 { continue }
-            c[k].body = w.bodies[i]
-            w.swept(mut c[k].body, i, dt, 1, mut c[k].found)
-        }
-    })
+/// Sweeps some of the fast bodies.
+pub fn World.do_ways(w: World, _: Crew, job: Job, piece: u64, mut c: [Way]) {
+    for k in 0..c.len() {
+        let i = w.fast[piece * job.size + k]
+        if (w.bodies[i].flags & BULLET) != 0 { continue }
+        c[k].body = w.bodies[i]
+        w.swept(mut c[k].body, i, job.dt, 1, mut c[k].found)
+    }
 }
 
 /// [[World.collide]] in pieces.
-fn World.collide_with(mut w: World, mut crew: Crew) needs { std.tasks.Tasks } {
+fn World.collide_with(mut w: World, mut crew: Crew) needs { Hands } {
     let n = w.net.active_contacts.len()
     // Few of many contacts are awake: going through all of them would cost more than it gains.
     if n < crew.few() || n * 4 < w.contacts.len() { w.collide(); return }
@@ -159,27 +213,39 @@ fn World.collide_with(mut w: World, mut crew: Crew) needs { std.tasks.Tasks } {
     w.recycled = 0
     crew.need_marks(n)
     let contacts = std.mem.take(mut w.contacts)
-    let size = physics.piece(contacts.len(), crew.workers)
-    w.renew_all(mut contacts[0..], size, crew.marks[0..])
+    Hands.contacts(w, crew, Job { size: crew.piece(contacts.len()) }, mut contacts[0..])
     w.contacts = move contacts
     let marks = crew.marks[0..]
     for k in 0..n { w.note(w.net.active_contacts[k], marks[k].load(.Relaxed)) }
     w.settle_touches()
 }
 
-fn World.renew_all(w: World, mut contacts: [Contact], size: u64, marks: [std.sync.Atomic<u64>]) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut contacts, size, |i: u64, mut c: [Contact]| {
-        let cuts = Cuts {}
+/// Works out some of the contacts, or keeps what they carried.
+pub fn World.do_contacts(w: World, crew: Crew, job: Job, piece: u64, mut c: [Contact]) {
+    let first = piece * job.size
+    if job.second {
         for k in 0..c.len() {
-            let e = i * size + k
-            let at = w.net.contacts[e].active
-            if at != physics.NONE { marks[at].store(w.renew(mut c[k], e.to_u32(), mut cuts), .Relaxed) }
+            let e = w.net.contacts[first + k]
+            if e.color == physics.NONE { continue }
+            let each = crew.plan.contact_size[e.color]
+            let part = crew.plan.contact_first[e.color] + e.slot.to_u64() / each
+            let at = e.slot.to_u64() % each
+            let per = per_block(e.color)
+            c[k].store(crew.contacts[part].blocks[at / per], at % per)
         }
-    })
+        return
+    }
+    let cuts = Cuts {}
+    let marks = crew.marks[0..]
+    for k in 0..c.len() {
+        let e = first + k
+        let at = w.net.contacts[e].active
+        if at != physics.NONE { marks[at].store(w.renew(mut c[k], e.to_u32(), mut cuts), .Relaxed) }
+    }
 }
 
 /// [[World.solve]] as a relay.
-fn World.solve_with(mut w: World, mut crew: Crew, dt: f32) needs { std.tasks.Tasks } {
+fn World.solve_with(mut w: World, mut crew: Crew, dt: f32) needs { Hands } {
     let pace = Pace.new(w.def, dt)
     let plan = std.mem.replace(mut crew.plan, physics.Plan.new())
     plan.make(w.net, pace.substeps, crew.workers)
@@ -190,44 +256,45 @@ fn World.solve_with(mut w: World, mut crew: Crew, dt: f32) needs { std.tasks.Tas
     while crew.drives.len() < nd { crew.drives.push([]) }
     while crew.joints.len() < nj { crew.joints.push([]) }
     while crew.contacts.len() < nc { crew.contacts.push(Pack { blocks: [], bounces: false, hears: false }) }
-    let drives: Vec<std.sync.Mutex<Vec<Drive>>> = Vec.with_capacity(nd)
-    let joints: Vec<std.sync.Mutex<Vec<JointStep>>> = Vec.with_capacity(nj)
-    let contacts: Vec<std.sync.Mutex<Pack>> = Vec.with_capacity(nc)
-    for k in 0..nd { drives.push(std.sync.Mutex.new(std.mem.take(mut crew.drives[k]))) }
-    for k in 0..nj { joints.push(std.sync.Mutex.new(std.mem.take(mut crew.joints[k]))) }
-    for k in 0..nc { contacts.push(std.sync.Mutex.new(std.mem.replace(mut crew.contacts[k], Pack { blocks: [], bounces: false, hears: false }))) }
-    let none = NO_ROWS
-    close(physics.Window { cells: crew.cells[0..] }, mut none[0..], 0, State {})
     let relay = plan.relay(crew.workers)
-    w.run(plan, relay, crew.workers, pace, crew.cells[0..], drives[0..], joints[0..], contacts[0..])
-    let any_bounce = false
-    for k in 0..nc { if (contacts[k].with { mut p => p.bounces }) { any_bounce = true } }
-    if any_bounce {
-        plan.make_bounces()
-        let again = plan.relay(crew.workers)
-        w.run(plan, again, crew.workers, pace, crew.cells[0..], drives[0..], joints[0..], contacts[0..])
+    let s = Shift {
+        plan: move plan, relay: move relay, pace: pace, cells: std.mem.take(mut crew.cells), drives: Vec.with_capacity(nd), joints: Vec.with_capacity(nj),
+        contacts: Vec.with_capacity(nc),
     }
+    for k in 0..nd { s.drives.push(std.sync.Mutex.new(std.mem.take(mut crew.drives[k]))) }
+    for k in 0..nj { s.joints.push(std.sync.Mutex.new(std.mem.take(mut crew.joints[k]))) }
+    for k in 0..nc { s.contacts.push(std.sync.Mutex.new(std.mem.replace(mut crew.contacts[k], Pack { blocks: [], bounces: false, hears: false }))) }
+    let none = NO_ROWS
+    close(physics.Window { cells: s.cells[0..] }, mut none[0..], 0, State {})
+    Hands.relay(w, s, crew.workers)
+    let any_bounce = false
+    for k in 0..nc { if (s.contacts[k].with { mut p => p.bounces }) { any_bounce = true } }
+    if any_bounce {
+        s.plan.make_bounces()
+        s.relay = s.plan.relay(crew.workers)
+        Hands.relay(w, s, crew.workers)
+    }
+    let Shift { plan: used, relay: _, pace: _, cells, drives, joints, contacts } = move s
+    crew.cells = move cells
     let k: u64 = 0
     for m in move drives { crew.drives[k] = std.sync.Mutex.into_inner(move m); k += 1 }
     k = 0
     for m in move joints { crew.joints[k] = std.sync.Mutex.into_inner(move m); k += 1 }
     k = 0
     for m in move contacts { crew.contacts[k] = std.sync.Mutex.into_inner(move m); k += 1 }
-    w.store_with(crew, plan, pace.inv_h)
-    crew.plan = move plan
+    crew.plan = move used
+    w.store_with(crew, pace.inv_h)
 }
 
-/// Every thread takes units until the last stage is done.
-fn World.run(w: World, plan: physics.Plan, relay: physics.Relay, workers: u64, pace: Pace, cells: [std.sync.Atomic<u64>], drives: [std.sync.Mutex<Vec<Drive>>], joints: [std.sync.Mutex<Vec<JointStep>>], contacts: [std.sync.Mutex<Pack>]) needs { std.tasks.Tasks } {
-    std.tasks.parallel_for(workers, |me: u64| {
-        let runner = relay.join(me)
-        loop {
-            match relay.turn(mut runner, plan.stages[0..], plan.claims[0..]) {
-                .None => { break }
-                .Some(t) => { w.work(plan, plan.phases[t.stage], t.unit, pace, physics.Window { cells: cells }, drives, joints, contacts) }
-            }
+/// What thread `me` does for the solver: it takes units until the last stage is done.
+pub fn World.help(w: World, s: Shift, me: u64) {
+    let runner = s.relay.join(me)
+    loop {
+        match s.relay.turn(mut runner, s.plan.stages[0..], s.plan.claims[0..]) {
+            .None => { break }
+            .Some(t) => { w.work(s.plan, s.plan.phases[t.stage], t.unit, s.pace, physics.Window { cells: s.cells[0..] }, s.drives[0..], s.joints[0..], s.contacts[0..]) }
         }
-    })
+    }
 }
 
 /// One unit of one stage.
@@ -291,57 +358,40 @@ fn World.work_contacts(w: World, mut p: Pack, phase: physics.Phase, s: physics.S
 }
 
 /// Keeps what joints and contacts carried, and reports hard impacts.
-fn World.store_with(mut w: World, crew: Crew, plan: physics.Plan, inv_h: f32) needs { std.tasks.Tasks } {
+fn World.store_with(mut w: World, crew: Crew, inv_h: f32) needs { Hands } {
     let n = w.net.active_joints.len()
     if n < crew.few() || n * 4 < w.joints.len() {
-        for k in 0..plan.joints.len() { store_joints(mut w.joints, crew.joints[k][0..], inv_h) }
+        for k in 0..crew.plan.joints.len() { store_joints(mut w.joints, crew.joints[k][0..], inv_h) }
     } else {
         let joints = std.mem.take(mut w.joints)
-        let size = physics.piece(joints.len(), crew.workers)
-        w.store_all_joints(mut joints[0..], size, crew.joints, plan, inv_h)
+        Hands.joints(w, crew, Job { size: crew.piece(joints.len()), dt: inv_h }, mut joints[0..])
         w.joints = move joints
     }
     n = w.net.touching
     if n < crew.few() || n * 4 < w.contacts.len() {
-        for k in 0..plan.contacts.len() {
+        for k in 0..crew.plan.contacts.len() {
             for b in 0..crew.contacts[k].blocks.len() { w.store_block(crew.contacts[k].blocks[b]) }
         }
         return
     }
     let contacts = std.mem.take(mut w.contacts)
-    let size = physics.piece(contacts.len(), crew.workers)
-    w.store_all_contacts(mut contacts[0..], size, crew.contacts, plan)
+    Hands.contacts(w, crew, Job { size: crew.piece(contacts.len()), second: true }, mut contacts[0..])
     w.contacts = move contacts
-    for k in 0..plan.contacts.len() {
+    for k in 0..crew.plan.contacts.len() {
         if !crew.contacts[k].hears { continue }
         for b in 0..crew.contacts[k].blocks.len() { w.hear_block(crew.contacts[k].blocks[b]) }
     }
 }
 
-fn World.store_all_joints(w: World, mut joints: [Joint], size: u64, parts: Vec<Vec<JointStep>>, plan: physics.Plan, inv_h: f32) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut joints, size, |i: u64, mut c: [Joint]| {
-        for k in 0..c.len() {
-            let e = w.net.joints[i * size + k]
-            if e.color == physics.NONE { continue }
-            let each = plan.joint_size[e.color]
-            let part = plan.joint_first[e.color] + e.slot.to_u64() / each
-            c[k].store(parts[part][e.slot.to_u64() % each], inv_h)
-        }
-    })
-}
-
-fn World.store_all_contacts(w: World, mut contacts: [Contact], size: u64, parts: Vec<Pack>, plan: physics.Plan) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut contacts, size, |i: u64, mut c: [Contact]| {
-        for k in 0..c.len() {
-            let e = w.net.contacts[i * size + k]
-            if e.color == physics.NONE { continue }
-            let each = plan.contact_size[e.color]
-            let part = plan.contact_first[e.color] + e.slot.to_u64() / each
-            let at = e.slot.to_u64() % each
-            let per = per_block(e.color)
-            c[k].store(parts[part].blocks[at / per], at % per)
-        }
-    })
+/// Keeps what some of the joints carried.
+pub fn World.do_joints(w: World, crew: Crew, job: Job, piece: u64, mut c: [Joint]) {
+    for k in 0..c.len() {
+        let e = w.net.joints[piece * job.size + k]
+        if e.color == physics.NONE { continue }
+        let each = crew.plan.joint_size[e.color]
+        let part = crew.plan.joint_first[e.color] + e.slot.to_u64() / each
+        c[k].store(crew.joints[part][e.slot.to_u64() % each], job.dt)
+    }
 }
 
 /// Marks of [[World.finish_with]]: rest, motion, fast, or fast and stopped where it has to; and
@@ -354,7 +404,7 @@ const GREW: u64 = 4
 
 /// [[World.finish]] in pieces: first the bodies, then the boxes of their shapes, and then one thread
 /// tells islands and trees about it in the order of the awake bodies.
-fn World.finish_with(mut w: World, mut crew: Crew, dt: f32) needs { std.tasks.Tasks } {
+fn World.finish_with(mut w: World, mut crew: Crew, dt: f32) needs { Hands } {
     let n = w.net.awake.len()
     let on = physics.Window { cells: crew.cells[0..] }
     if n < crew.few() || n * 4 < w.bodies.len() {
@@ -363,16 +413,14 @@ fn World.finish_with(mut w: World, mut crew: Crew, dt: f32) needs { std.tasks.Ta
         return
     }
     crew.need_marks(n)
-    let marks = crew.marks[0..]
     let split_time = w.begin_finish()
     let bodies = std.mem.take(mut w.bodies)
-    let size = physics.piece(bodies.len(), crew.workers)
-    w.settle_all(mut bodies[0..], size, physics.Window { cells: crew.cells[0..] }, crew.marks[0..], dt)
+    Hands.bodies(w, crew, Job { size: crew.piece(bodies.len()), dt: dt }, mut bodies[0..])
     w.bodies = move bodies
     let boxes = std.mem.take(mut w.boxes)
-    size = physics.piece(boxes.len(), crew.workers)
-    w.fit_all(mut boxes[0..], size, crew.marks[0..], false)
+    Hands.boxes(w, crew, Job { size: crew.piece(boxes.len()) }, mut boxes[0..])
     w.boxes = move boxes
+    let marks = crew.marks[0..]
     for k in 0..n {
         let i = w.net.awake[k]
         let m = marks[k].load(.Relaxed)
@@ -392,37 +440,36 @@ fn World.grow_trees(mut w: World, i: u32) {
     }
 }
 
-fn World.settle_all(w: World, mut bodies: [Body], size: u64, on: physics.Window, marks: [std.sync.Atomic<u64>], dt: f32) needs { std.tasks.Tasks } {
-    let max_spin = physics.MAX_TURN / dt
-    let cells = on.cells
-    std.tasks.par_for_chunks_mut(mut bodies, size, |i: u64, mut c: [Body]| {
-        let none = NO_ROWS
-        for k in 0..c.len() {
-            let slot = i * size + k
-            let at = w.net.nodes[slot].awake
-            if at == physics.NONE { continue }
-            let motion = w.settle_body(mut c[k], slot.to_u32(), open(physics.Window { cells: cells }, none[0..], at.to_u64() + 1), dt, max_spin)
-            marks[at].store(if motion is .Resting { RESTS } else if motion is .Moving { MOVES } else { FLIES }, .Relaxed)
-        }
-    })
+/// Moves some of the bodies to where the solver put them.
+pub fn World.do_bodies(w: World, crew: Crew, job: Job, piece: u64, mut c: [Body]) {
+    let max_spin = physics.MAX_TURN / job.dt
+    let marks = crew.marks[0..]
+    let none = NO_ROWS
+    for k in 0..c.len() {
+        let slot = piece * job.size + k
+        let at = w.net.nodes[slot].awake
+        if at == physics.NONE { continue }
+        let motion = w.settle_body(mut c[k], slot.to_u32(), open(physics.Window { cells: crew.cells[0..] }, none[0..], at.to_u64() + 1), job.dt, max_spin)
+        marks[at].store(if motion is .Resting { RESTS } else if motion is .Moving { MOVES } else { FLIES }, .Relaxed)
+    }
 }
 
-/// [[World.fit_boxes]] for all bodies that are not fast, or for those that are and have been swept.
-fn World.fit_all(w: World, mut boxes: [Aabb], size: u64, marks: [std.sync.Atomic<u64>], swept: bool) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut boxes, size, |i: u64, mut c: [Aabb]| {
-        for k in 0..c.len() {
-            let s = i * size + k
-            if !w.shape_slots.is_used(s.to_u32()) { continue }
-            let row = w.shapes[s]
-            let at = w.net.nodes[row.body].awake
-            if at == physics.NONE { continue }
-            let m = marks[at].load(.Relaxed) & 3
-            if (if swept { m != SWEPT } else { m == FLIES }) { continue }
-            let tight = w.bounds_of(row, w.bodies[row.body].pose).grow(physics.SPECULATIVE)
-            if !physics.Bounds.contains<Aabb>(c[k], tight) {
-                c[k] = tight.grow(row.margin)
-                let _ = marks[at].fetch_or(GREW, .Relaxed)
-            }
+/// [[World.fit_boxes]] for the bodies among them that are not fast, or for those that are and have
+/// been swept.
+pub fn World.do_boxes(w: World, crew: Crew, job: Job, piece: u64, mut c: [Aabb]) {
+    let marks = crew.marks[0..]
+    for k in 0..c.len() {
+        let s = piece * job.size + k
+        if !w.shape_slots.is_used(s.to_u32()) { continue }
+        let row = w.shapes[s]
+        let at = w.net.nodes[row.body].awake
+        if at == physics.NONE { continue }
+        let m = marks[at].load(.Relaxed) & 3
+        if (if job.second { m != SWEPT } else { m == FLIES }) { continue }
+        let tight = w.bounds_of(row, w.bodies[row.body].pose).grow(physics.SPECULATIVE)
+        if !physics.Bounds.contains<Aabb>(c[k], tight) {
+            c[k] = tight.grow(row.margin)
+            let _ = marks[at].fetch_or(GREW, .Relaxed)
         }
-    })
+    }
 }

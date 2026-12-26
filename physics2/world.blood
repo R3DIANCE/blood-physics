@@ -101,7 +101,7 @@ const OWN_MASS: u32 = 8
 
 /// The part of a body that every step reads.
 @derive(Copy)
-struct Body {
+pub struct Body {
     pose: Pose = Pose {}
     /// The centre of mass, now and where the last sweep ended.
     center: math.Vec2 = math.Vec2.ZERO
@@ -194,7 +194,7 @@ struct ContactPoint {
 const HAS_CACHE: u32 = 0x100
 
 @derive(Copy)
-struct Contact {
+pub struct Contact {
     shape_a: u32 = 0
     shape_b: u32 = 0
     n: u32 = 0

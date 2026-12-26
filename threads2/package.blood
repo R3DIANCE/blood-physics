@@ -1,0 +1,11 @@
+/// Threads for `World.step_with` of `physics2`: a layer that hands its work to `std.tasks`. It is a
+/// package of its own because only it needs access to threads.
+Package {
+    name: "threads2"
+    version: "0.2.0"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "physics" }
+        Dep { name: "physics2" }
+    ]
+}

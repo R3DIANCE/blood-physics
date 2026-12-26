@@ -8,5 +8,7 @@ Package {
         Dep { name: "physics" }
         Dep { name: "physics2" }
         Dep { name: "physics3" }
+        Dep { name: "threads2", caps: [.Scheduler] }
+        Dep { name: "threads3", caps: [.Scheduler] }
     ]
 }

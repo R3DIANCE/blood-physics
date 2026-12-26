@@ -4,7 +4,7 @@ const TICK: f32 = 1.0 / 60.0
 
 struct Ray2 { from: math.Vec2, to: math.Vec2 }
 
-fn run2(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs { std.tasks.Tasks } {
+fn run2(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs { physics2.Hands } {
     let crew = physics2.Crew.new(threads)
     let t = Tape { words: move words, at: 0 }
     let def = physics2.WorldDef { gravity: t.v2() }

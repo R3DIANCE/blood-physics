@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.23"
-    members: ["core", "physics2", "physics3", "bench", "examples/ecs"]
+    members: ["core", "physics2", "physics3", "threads2", "threads3", "bench", "examples/ecs"]
 }

@@ -57,8 +57,12 @@ More programs, all of them run by CI: [2D](physics2/README.md), [3D](physics3/RE
 ## Several threads
 
 `step_with` does the work of `step` on a pool of threads, with the same result to the last bit.
-Whoever calls it provides the pool, and the `package.blood` of the program needs the capability
-`.Scheduler`; the packages themselves ask for none.
+`physics2` and `physics3` themselves may not start threads. A small package beside them does, and only
+who adds it grants the capability for it (`threads3` for 3D):
+
+```sh
+blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path threads2 --caps=Scheduler
+```
 
 ```blood
 fn main() needs { std.sys.Stdio } fails { physics.Refused, std.sys.IoError } {
@@ -70,7 +74,7 @@ fn main() needs { std.sys.Stdio } fails { physics.Refused, std.sys.IoError } {
         let b = w.add_body(physics2.BodyDef { pose: physics2.Pose { p: p } })?
         let _ = w.add_shape(b, physics2.box(0.4, 0.4), physics2.ShapeDef {})?
     }
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, threads2.Pool } {
         // At most this many threads. Keep the crew: it holds the lists they work with.
         let crew = physics2.Crew.new(8)
         for _ in 0..120u64 { let _ = w.step_with(mut crew, 1.0 / 60.0) }
@@ -79,7 +83,7 @@ fn main() needs { std.sys.Stdio } fails { physics.Refused, std.sys.IoError } {
 }
 ```
 
-It pays from about 1,000 awake bodies on in 2D and 500 in 3D. A step with less work, counted against
+The program's own `package.blood` needs `.Scheduler` in `caps` too. It pays from about 1,000 awake bodies on in 2D and 500 in 3D. A step with less work, counted against
 `Crew.least`, stays on one thread by itself. Threads that wait spin for up to a millisecond, so give
 it fewer threads than the PC has cores if other work runs beside it.
 

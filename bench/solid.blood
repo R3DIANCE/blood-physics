@@ -12,7 +12,7 @@ fn hull_of(mut w: physics3.World, points: Vec<math.Vec3>) -> physics3.Shape {
     physics3.sphere(0.1)
 }
 
-fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs { std.tasks.Tasks } {
+fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs { physics3.Hands } {
     let crew = physics3.Crew.new(threads)
     let t = Tape { words: move words, at: 0 }
     let def = physics3.WorldDef { gravity: t.v3() }

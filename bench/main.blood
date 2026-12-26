@@ -14,7 +14,7 @@ pub fn main() fails { std.sys.IoError } {
         let every = if args[2] == "dump" { std.num.parse_u64(args[3]) ?? 1 } else { 0u64 }
         let last = if every > 0 { 4u64 } else { 3 }
         let threads = if args.len() > last { std.num.parse_u64(args[last]) ?? 1 } else { 1 }
-        provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks, threads2.Pool, threads3.Pool } {
             let out = if args[0].ends_with(".3d") { run3(move words, steps, every, threads) } else { run2(move words, steps, every, threads) }
             std.sys.Stdio.write_out(out)?
         }

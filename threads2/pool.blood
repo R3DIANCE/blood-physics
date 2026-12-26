@@ -1,0 +1,27 @@
+/// `Pool`: steps worlds of `physics2` on the threads of `std.tasks`.
+namespace threads2
+
+/// Provide it together with the threads themselves:
+/// `provide { std.tasks.PoolTasks, threads2.Pool } { .. }`.
+pub layer Pool: physics2.Hands needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.tasks.Tasks.width() }
+    fn searches(w: physics2.World, crew: physics2.Crew, job: physics2.Job, mut items: [physics.Search]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics.Search]| { w.do_searches(crew, job, i, mut c) })
+    }
+    fn contacts(w: physics2.World, crew: physics2.Crew, job: physics2.Job, mut items: [physics2.Contact]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics2.Contact]| { w.do_contacts(crew, job, i, mut c) })
+    }
+    fn joints(w: physics2.World, crew: physics2.Crew, job: physics2.Job, mut items: [physics2.Joint]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics2.Joint]| { w.do_joints(crew, job, i, mut c) })
+    }
+    fn bodies(w: physics2.World, crew: physics2.Crew, job: physics2.Job, mut items: [physics2.Body]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics2.Body]| { w.do_bodies(crew, job, i, mut c) })
+    }
+    fn boxes(w: physics2.World, crew: physics2.Crew, job: physics2.Job, mut items: [physics2.Aabb]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics2.Aabb]| { w.do_boxes(crew, job, i, mut c) })
+    }
+    fn ways(w: physics2.World, crew: physics2.Crew, job: physics2.Job, mut items: [physics2.Way]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics2.Way]| { w.do_ways(crew, job, i, mut c) })
+    }
+    fn relay(w: physics2.World, s: physics2.Shift, workers: u64) { std.tasks.parallel_for(workers, |me: u64| { w.help(s, me) }) }
+}
