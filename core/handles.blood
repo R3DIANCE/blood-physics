@@ -16,6 +16,8 @@ pub enum Refused {
     BadShape
     /// The world is full: 1,048,576 of a kind.
     Full
+    /// A surface of triangles can only be on a static body, and not be a sensor.
+    NotStatic
 }
 
 /// A body in a world. 8 bytes.

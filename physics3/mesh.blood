@@ -1,0 +1,642 @@
+/// Surfaces made of triangles, for ground and walls: building them, their box tree, and what a
+/// triangle knows about its neighbours. A height field is one whose triangles are worked out from a
+/// grid of heights when they are needed.
+namespace physics3
+
+/// A surface kept in a world. 8 bytes.
+@derive(Copy, Eq, Hash, Show)
+pub struct MeshId {
+    priv slot: u32 = 0xFFFF_FFFF
+    priv gen: u32 = 0
+}
+
+/// A handle that names nothing.
+pub const MeshId.NONE: MeshId = MeshId { slot: 0xFFFF_FFFF, gen: 0 }
+
+/// The most triangles of a surface.
+pub const MAX_TRIANGLES: u64 = 67_108_864
+
+/// A triangle: its corners, counterclockwise from outside, and the triangle beyond each edge. Edge
+/// `k` goes from corner `k` to the next.
+@derive(Copy)
+struct Plate { v: [u32; 3], over: [u32; 3] }
+
+/// A node of the box tree, 32 bytes. The first child follows its parent.
+@derive(Copy)
+struct Stop {
+    lo: math.Vec3
+    /// Where to go on when the box is missed, or after a leaf.
+    next: u32
+    hi: math.Vec3
+    /// The first triangle times 8 and the number of triangles, or 0.
+    leaf: u32
+}
+
+/// A surface of triangles, solid only from the side from which their corners run counterclockwise.
+/// Build it once with [[Mesh.new]] or [[Mesh.from_heights]], give it to a world with
+/// [[World.add_mesh]], and use it for any number of shapes on static bodies.
+pub struct Mesh {
+    priv points: Vec<math.Vec3>
+    priv plates: Vec<Plate>
+    priv stops: Vec<Stop>
+    /// For a height field: how many heights there are along x and z, and how far apart.
+    priv cols: u32
+    priv rows: u32
+    priv step_x: f32
+    priv step_z: f32
+    priv heights: Vec<f32>
+    priv bounds: Aabb
+}
+
+fn Mesh.nothing() -> Mesh { Mesh { points: [], plates: [], stops: [], cols: 0, rows: 0, step_x: 0.0, step_z: 0.0, heights: [], bounds: Aabb {} } }
+
+/// A surface from corners and triples of corner numbers, counterclockwise from outside. Corners in
+/// the same place count as one, so that bodies slide over the seams. Triangles without area are left
+/// out. Refuses numbers of corners that do not exist, and when nothing is left.
+pub fn Mesh.new(points: [math.Vec3], triangles: [[u32; 3]]) -> Mesh fails { physics.Refused } {
+    if triangles.len() > MAX_TRIANGLES || points.len() > 4 * MAX_TRIANGLES { fail .Full }
+    for v in points {
+        if !is_sane(v) { fail .BadNumber }
+    }
+    let m = Mesh.nothing()
+    // The number each corner gets once equal ones are one.
+    let new_of: Vec<u32> = Vec.with_capacity(points.len())
+    let known = physics.Pairs.new()
+    for i in 0..points.len() {
+        // Adding zero makes a negative zero positive.
+        let v = points[i].plus(math.Vec3.ZERO)
+        let key = std.hash.mix64(std.hash.mix64(v.x.to_bits().to_u64() | (v.y.to_bits().to_u64() << 32)) ^ v.z.to_bits().to_u64())
+        loop {
+            if key == 0 { key = 1 }
+            let old = known.find(key)
+            if old == physics.NONE {
+                known.insert(key, m.points.len().to_u32())
+                new_of.push(m.points.len().to_u32())
+                m.points.push(v)
+                break
+            }
+            if m.points[old] == v {
+                new_of.push(old)
+                break
+            }
+            key = key.wrapping_add(1)
+        }
+    }
+    for t in triangles {
+        let v: [u32; 3] = [0; 3]
+        for k in 0..3u64 {
+            if t[k] >= new_of.len() { fail .BadShape }
+            v[k] = new_of[t[k]]
+        }
+        if is_sliver(m.points[v[0]], m.points[v[1]], m.points[v[2]]) { continue }
+        m.plates.push(Plate { v: v, over: [physics.NONE; 3] })
+    }
+    if m.plates.len() == 0 { fail .BadShape }
+    m.grow_tree()
+    m.join_edges()
+    move m
+}
+
+/// Too thin for its normal to mean anything.
+fn is_sliver(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> bool {
+    let longest = physics.most(a.distance_sq(b), physics.most(b.distance_sq(c), c.distance_sq(a)))
+    let area = norm(b.minus(a).crossed(c.minus(a)))
+    !(area > 1.0e-5 * longest) || !(area > 1.0e-10)
+}
+
+/// Ground from a grid of heights: `heights[row * cols + col]` is the height at
+/// `x = col * step_x` and `z = row * step_z`. It is solid from above. It takes 4 bytes for each
+/// height, far less than the same triangles from [[Mesh.new]].
+pub fn Mesh.from_heights(cols: u64, rows: u64, step_x: f32, step_z: f32, heights: [f32]) -> Mesh fails { physics.Refused } {
+    if !physics.is_within(step_x, physics.HUGE) || !physics.is_within(step_z, physics.HUGE) { fail .BadNumber }
+    if cols < 2 || rows < 2 || !(step_x >= physics.SLOP) || !(step_z >= physics.SLOP) { fail .BadShape }
+    if cols > MAX_TRIANGLES || rows > MAX_TRIANGLES || (cols - 1) * (rows - 1) * 2 > MAX_TRIANGLES { fail .Full }
+    if heights.len() != cols * rows { fail .BadShape }
+    let far = vec(step_x * (cols - 1).to_f32(), 0.0, step_z * (rows - 1).to_f32())
+    if !is_sane(far) { fail .BadNumber }
+    let m = Mesh.nothing()
+    let lo = std.f32.MAX
+    let hi = -std.f32.MAX
+    for y in heights {
+        if !physics.is_within(y, physics.HUGE) { fail .BadNumber }
+        lo = physics.least(lo, y)
+        hi = physics.most(hi, y)
+        m.heights.push(y)
+    }
+    m.cols = cols.to_u32()
+    m.rows = rows.to_u32()
+    m.step_x = step_x
+    m.step_z = step_z
+    m.bounds = Aabb { lo: vec(0.0, lo, 0.0), hi: vec(far.x, hi, far.z) }
+    move m
+}
+
+pub fn Mesh.triangle_count(m: Mesh) -> u64 {
+    if m.cols > 0 { return 2 * (m.cols.to_u64() - 1) * (m.rows.to_u64() - 1) }
+    m.plates.len()
+}
+
+/// The corners of triangle `i`, counterclockwise from outside. The order of the triangles is not
+/// that in which they were given.
+pub fn Mesh.triangle(m: Mesh, i: u64) -> [math.Vec3; 3] {
+    if i >= m.triangle_count() { return [math.Vec3.ZERO; 3] }
+    m.corners(i.to_u32())
+}
+
+/// The box around it.
+pub fn Mesh.extent(m: Mesh) -> Aabb { m.bounds }
+
+/// The memory it holds, in bytes.
+pub fn Mesh.bytes(m: Mesh) -> u64 {
+    m.points.cap() * 12 + m.plates.cap() * std.mem.size_of<Plate>() + m.stops.cap() * std.mem.size_of<Stop>() + m.heights.cap() * 4 + std.mem.size_of<Mesh>()
+}
+
+/// The box of a corner list.
+@inline(always)
+fn box_of(p: [math.Vec3; 3]) -> Aabb { Aabb { lo: low(p[0], low(p[1], p[2])), hi: high(p[0], high(p[1], p[2])) } }
+
+@inline
+fn Mesh.corners(m: Mesh, i: u32) -> [math.Vec3; 3] {
+    if m.cols == 0 {
+        let v = m.plates[i].v
+        return [m.points[v[0]], m.points[v[1]], m.points[v[2]]]
+    }
+    // The cell is cut from the corner at the next column to the one at the next row.
+    let cell = i >> 1
+    let row = cell / (m.cols - 1)
+    let col = cell - row * (m.cols - 1)
+    if (i & 1) == 0 { return [m.knot(col, row), m.knot(col, row + 1), m.knot(col + 1, row)] }
+    [m.knot(col + 1, row + 1), m.knot(col + 1, row), m.knot(col, row + 1)]
+}
+
+/// A corner of the grid.
+@inline(always)
+fn Mesh.knot(m: Mesh, col: u32, row: u32) -> math.Vec3 {
+    vec(m.step_x * col.to_f32(), m.heights[row.to_u64() * m.cols.to_u64() + col.to_u64()], m.step_z * row.to_f32())
+}
+
+/// The triangle beyond edge `k`, or `NONE`.
+@inline
+fn Mesh.beyond(m: Mesh, i: u32, k: u64) -> u32 {
+    if m.cols == 0 { return m.plates[i].over[k] }
+    let wide = m.cols - 1
+    let cell = i >> 1
+    let row = cell / wide
+    let col = cell - row * wide
+    if k == 1 { return i ^ 1 }
+    if (i & 1) == 0 {
+        if k == 0 { return if col == 0 { physics.NONE } else { i - 1 } }
+        return if row == 0 { physics.NONE } else { i - 2 * wide + 1 }
+    }
+    if k == 0 { return if col + 1 == wide { physics.NONE } else { i + 1 } }
+    if row + 2 == m.rows { physics.NONE } else { i + 2 * wide - 1 }
+}
+
+/// Finds the triangle beyond each edge: the one that has it in the other direction.
+fn Mesh.join_edges(mut m: Mesh) {
+    let edges = physics.Pairs.new()
+    for i in 0..m.plates.len() {
+        for k in 0..3u64 {
+            let key = edge_key(m.plates[i].v[k], m.plates[i].v[(k + 1) % 3])
+            if !edges.has(key) { edges.insert(key, i.to_u32()) }
+        }
+    }
+    for i in 0..m.plates.len() {
+        for k in 0..3u64 { m.plates[i].over[k] = edges.find(edge_key(m.plates[i].v[(k + 1) % 3], m.plates[i].v[k])) }
+    }
+}
+
+@inline(always)
+fn edge_key(from: u32, to: u32) -> u64 { ((from.to_u64() + 1) << 32) | to.to_u64() }
+
+/// How many places to cut a box are tried.
+const BINS: u64 = 16
+
+/// Sorts the triangles into boxes within boxes with at most four in the smallest. Each cut is
+/// the one of 16 that makes the boxes smallest.
+fn Mesh.grow_tree(mut m: Mesh) {
+    let n = m.plates.len()
+    let boxes: Vec<Aabb> = Vec.with_capacity(n)
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        boxes.push(box_of(m.corners(i.to_u32())))
+        order.push(i.to_u32())
+    }
+    // Each entry is a stretch of `order` that still needs a node, or a node to close.
+    let jobs: Vec<(u32, u32, bool)> = [(0, n.to_u32(), false)]
+    while jobs.len() > 0 {
+        let (from, to, is_close) = jobs[jobs.len() - 1]
+        jobs.truncate(jobs.len() - 1)
+        if is_close {
+            m.stops[from].next = m.stops.len().to_u32()
+            continue
+        }
+        let all = boxes[order[from]]
+        let mid = Aabb { lo: center2(all), hi: center2(all) }
+        for k in from..to {
+            let b = boxes[order[k]]
+            all = physics.Bounds.union<Aabb>(all, b)
+            mid = Aabb { lo: low(mid.lo, center2(b)), hi: high(mid.hi, center2(b)) }
+        }
+        let me = m.stops.len().to_u32()
+        let count = to - from
+        m.stops.push(Stop { lo: all.lo, hi: all.hi, next: me + 1, leaf: if count <= 4 { from * 8 + count } else { 0 } })
+        if count <= 4 { continue }
+        let cut = split_at(boxes, mut order[from..to], mid)
+        jobs.push((me, 0, true))
+        jobs.push((from + cut, to, false))
+        jobs.push((from, from + cut, false))
+    }
+    let plates: Vec<Plate> = Vec.with_capacity(n)
+    for i in order { plates.push(m.plates[i]) }
+    m.plates = move plates
+    m.bounds = Aabb { lo: m.stops[0].lo, hi: m.stops[0].hi }
+}
+
+/// Twice the middle of a box.
+@inline(always)
+fn center2(b: Aabb) -> math.Vec3 { b.lo.plus(b.hi) }
+
+@inline(always)
+fn part(v: math.Vec3, axis: u64) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+/// Puts the triangles in front that belong into the first box, and returns how many.
+fn split_at(boxes: Vec<Aabb>, mut order: [u32], mid: Aabb) -> u32 {
+    let size = mid.hi.minus(mid.lo)
+    let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+    let lo = part(mid.lo, axis)
+    let wide = part(size, axis)
+    let half = (order.len() / 2).to_u32()
+    if !(wide > 0.0) { return half }
+    let k = BINS.to_f32() * 0.9999 / wide
+    let count: [u32; 16] = [0; 16]
+    let sum: [Aabb; 16] = [Aabb {}; 16]
+    for i in order {
+        let b = ((part(center2(boxes[i]), axis) - lo) * k).to_u64()
+        sum[b] = if count[b] == 0 { boxes[i] } else { physics.Bounds.union<Aabb>(sum[b], boxes[i]) }
+        count[b] += 1
+    }
+    // The cost of everything from bin `b` on.
+    let after: [f32; 16] = [0.0; 16]
+    let box = Aabb {}
+    let n: u32 = 0
+    for j in 0..BINS {
+        let b = BINS - 1 - j
+        if count[b] > 0 {
+            box = if n == 0 { sum[b] } else { physics.Bounds.union<Aabb>(box, sum[b]) }
+            n += count[b]
+        }
+        after[b] = if n == 0 { 0.0 } else { n.to_f32() * physics.Bounds.cost<Aabb>(box) }
+    }
+    let best: u64 = 0
+    let least = std.f32.MAX
+    n = 0
+    for b in 1..BINS {
+        if count[b - 1] > 0 {
+            box = if n == 0 { sum[b - 1] } else { physics.Bounds.union<Aabb>(box, sum[b - 1]) }
+            n += count[b - 1]
+        }
+        let cost = after[b] + n.to_f32() * physics.Bounds.cost<Aabb>(box)
+        if n > 0 && n < order.len() && cost < least {
+            least = cost
+            best = b
+        }
+    }
+    if best == 0 { return half }
+    let at: u64 = 0
+    for i in 0..order.len() {
+        let x = order[i]
+        if ((part(center2(boxes[x]), axis) - lo) * k).to_u64() < best {
+            order[i] = order[at]
+            order[at] = x
+            at += 1
+        }
+    }
+    at.to_u32()
+}
+
+/// A walk over the triangles whose boxes overlap a box.
+@derive(Copy)
+struct Crawl {
+    area: Aabb
+    /// The next node, or the present row of a grid.
+    node: u32 = 0
+    /// The triangles of the present leaf that are left.
+    at: u32 = 0
+    end: u32 = 0
+    first_col: u32 = 0
+    end_col: u32 = 0
+    end_row: u32 = 0
+}
+
+fn Mesh.crawl(m: Mesh, area: Aabb) -> Crawl {
+    let c = Crawl { area: area }
+    if m.cols == 0 { return c }
+    if !physics.Bounds.overlaps<Aabb>(m.bounds, area) { return c }
+    let (a, b) = m.cells(area.lo.x, area.hi.x, m.step_x, m.cols)
+    let (d, e) = m.cells(area.lo.z, area.hi.z, m.step_z, m.rows)
+    c.first_col = a
+    c.end_col = b
+    c.node = d
+    c.end_row = e
+    c.at = 2 * (d * (m.cols - 1) + a)
+    c.end = c.at + 2 * (b - a)
+    c
+}
+
+/// The cells between two places along an axis of the grid, the end not included.
+@inline(always)
+fn Mesh.cells(_: Mesh, lo: f32, hi: f32, step: f32, n: u32) -> (u32, u32) {
+    let last = (n - 2).to_f32()
+    (physics.within((lo / step).floor(), 0.0, last).to_u32(), physics.within((hi / step).floor(), 0.0, last).to_u32() + 1)
+}
+
+/// The next triangle, or `NONE`.
+@inline
+fn Crawl.next(mut c: Crawl, m: Mesh) -> u32 {
+    loop {
+        while c.at < c.end {
+            let i = c.at
+            c.at += 1
+            if physics.Bounds.overlaps<Aabb>(box_of(m.corners(i)), c.area) { return i }
+        }
+        if m.cols > 0 {
+            c.node += 1
+            if c.node >= c.end_row { return physics.NONE }
+            c.at = 2 * (c.node * (m.cols - 1) + c.first_col)
+            c.end = c.at + 2 * (c.end_col - c.first_col)
+            continue
+        }
+        if c.node >= m.stops.len() { return physics.NONE }
+        let s = m.stops[c.node]
+        if !physics.Bounds.overlaps<Aabb>(Aabb { lo: s.lo, hi: s.hi }, c.area) {
+            c.node = s.next
+            continue
+        }
+        c.node += 1
+        if s.leaf != 0 {
+            c.at = s.leaf >> 3
+            c.end = c.at + (s.leaf & 7)
+        }
+    }
+}
+
+/// A walk over the triangles near the way of a box of size `half` from `from` to `to`. In a grid the
+/// nearest come first.
+@derive(Copy)
+struct Trail {
+    from: math.Vec3
+    to: math.Vec3
+    half: math.Vec3
+    node: u32 = 0
+    at: u32 = 0
+    end: u32 = 0
+    /// Columns still to visit; the present one is `node`.
+    left: u32 = 0
+}
+
+fn Mesh.trail(m: Mesh, from: math.Vec3, to: math.Vec3, half: math.Vec3) -> Trail {
+    let c = Trail { from: from, to: to, half: half }
+    if m.cols == 0 { return c }
+    let (a, b) = m.cells(physics.least(from.x, to.x) - half.x, physics.most(from.x, to.x) + half.x, m.step_x, m.cols)
+    c.left = b - a
+    c.node = if to.x >= from.x { a } else { b - 1 }
+    c
+}
+
+/// The next triangle within `limit` of the way, or `NONE`.
+@inline
+fn Trail.next(mut c: Trail, m: Mesh, limit: f32) -> u32 {
+    loop {
+        if m.cols > 0 {
+            while c.at < c.end {
+                let i = c.at
+                // Down a column: both triangles of a cell, then the next row.
+                c.at += if (i & 1) == 0 { 1 } else { 2 * (m.cols - 1) - 1 }
+                if c.may_meet(box_of(m.corners(i)), limit) { return i }
+            }
+            if c.left == 0 { return physics.NONE }
+            c.open_column(m, limit)
+            continue
+        }
+        while c.at < c.end {
+            let i = c.at
+            c.at += 1
+            if c.may_meet(box_of(m.corners(i)), limit) { return i }
+        }
+        if c.node >= m.stops.len() { return physics.NONE }
+        let s = m.stops[c.node]
+        if !c.may_meet(Aabb { lo: s.lo, hi: s.hi }, limit) {
+            c.node = s.next
+            continue
+        }
+        c.node += 1
+        if s.leaf != 0 {
+            c.at = s.leaf >> 3
+            c.end = c.at + (s.leaf & 7)
+        }
+    }
+}
+
+@inline(always)
+fn Trail.may_meet(c: Trail, b: Aabb, limit: f32) -> bool { ray_meets_box(c.from, c.to, limit, Aabb { lo: b.lo.minus(c.half), hi: b.hi.plus(c.half) }) }
+
+/// Finds the rows of a column that the way crosses.
+fn Trail.open_column(mut c: Trail, m: Mesh, limit: f32) {
+    let col = c.node
+    c.left -= 1
+    if c.to.x >= c.from.x { c.node += 1 } else if c.node > 0 { c.node -= 1 }
+    c.at = 0
+    c.end = 0
+    let d = c.to.minus(c.from)
+    let t0: f32 = 0.0
+    let t1 = limit
+    if d.x != 0.0 {
+        let a = (m.step_x * col.to_f32() - c.half.x - c.from.x) / d.x
+        let b = (m.step_x * (col + 1).to_f32() + c.half.x - c.from.x) / d.x
+        t0 = physics.most(t0, physics.least(a, b) - 1.0e-4)
+        t1 = physics.least(t1, physics.most(a, b) + 1.0e-4)
+    }
+    if t0 > t1 { return }
+    let a = c.from.z + t0 * d.z
+    let b = c.from.z + t1 * d.z
+    // Rounding must not lose a row.
+    let slack = c.half.z + 1.0e-5 * (a.abs() + b.abs()) + 1.0e-4 * m.step_z
+    let lo = physics.least(a, b) - slack
+    let hi = physics.most(a, b) + slack
+    if hi < 0.0 || lo > m.bounds.hi.z { return }
+    let (from, to) = m.cells(lo, hi, m.step_z, m.rows)
+    c.at = 2 * (from * (m.cols - 1) + col)
+    c.end = 2 * ((to - 1) * (m.cols - 1) + col) + 2
+}
+
+/// A triangle with what matters about its neighbours, in any frame.
+@derive(Copy)
+struct Facet {
+    p: [math.Vec3; 3]
+    n: math.Vec3
+    /// Across each edge away from the triangle, in its plane.
+    out: [math.Vec3; 3]
+    /// The same for the neighbour beyond: away from it, in its plane.
+    back: [math.Vec3; 3]
+    edge: [Bend; 3]
+    index: u32
+}
+
+/// How the surface goes on beyond an edge.
+@derive(Copy, Eq)
+enum Bend {
+    /// It ends.
+    End
+    /// It bends down, so that something can lie on the edge.
+    Ridge
+    /// It goes on flat or upwards: nothing touches the edge without touching a face.
+    Flat
+}
+
+/// Triangle `i` seen from a frame, which is given by the pose of the mesh in it.
+fn Mesh.facet(m: Mesh, i: u32, turn: Turn, move_by: math.Vec3) -> Facet {
+    let q = m.corners(i)
+    let p = [turn.apply(q[0]).plus(move_by), turn.apply(q[1]).plus(move_by), turn.apply(q[2]).plus(move_by)]
+    let f = Facet { p: p, n: unit(p[1].minus(p[0]).crossed(p[2].minus(p[0]))), out: [math.Vec3.ZERO; 3], back: [math.Vec3.ZERO; 3], edge: [.End; 3], index: i }
+    for k in 0..3u64 {
+        let e = unit(p[(k + 1) % 3].minus(p[k]))
+        f.out[k] = e.crossed(f.n)
+        let o = m.beyond(i, k)
+        if o == physics.NONE { continue }
+        let r = m.corners(o)
+        let n = turn.apply(unit(r[1].minus(r[0]).crossed(r[2].minus(r[0]))))
+        f.edge[k] = if n.dotted(f.out[k]) > 0.01 { .Ridge } else { .Flat }
+        f.back[k] = n.crossed(e)
+    }
+    f
+}
+
+/// How far `v` is in front of the plane.
+@inline(always)
+fn Facet.gap(f: Facet, v: math.Vec3) -> f32 { f.n.dotted(v.minus(f.p[0])) }
+
+/// Whether something can touch the triangle in direction `d` at edge `k`. Otherwise a neighbour
+/// is nearer, and to push that way would trip what slides over the seam between them.
+@inline(always)
+fn Facet.is_open(f: Facet, k: u64, d: math.Vec3) -> bool {
+    if d.dotted(f.out[k]) <= 0.01 { return true }
+    match f.edge[k] {
+        .End => true
+        .Ridge => d.dotted(f.back[k]) >= -0.01
+        .Flat => false
+    }
+}
+
+/// [[Facet.is_open]] at the corners `at`, a bit for each: one corner has two edges, two have one,
+/// and all three are the face.
+fn Facet.is_open_at(f: Facet, at: u32, d: math.Vec3) -> bool {
+    match at {
+        1 => f.is_open(0, d) && f.is_open(2, d)
+        2 => f.is_open(1, d) && f.is_open(0, d)
+        4 => f.is_open(2, d) && f.is_open(1, d)
+        3 => f.is_open(0, d)
+        6 => f.is_open(1, d)
+        5 => f.is_open(2, d)
+        _ => true
+    }
+}
+
+/// Whether `v` is over or under the triangle.
+@inline(always)
+fn Facet.is_over(f: Facet, v: math.Vec3) -> bool {
+    f.out[0].dotted(v.minus(f.p[0])) <= 0.0 && f.out[1].dotted(v.minus(f.p[1])) <= 0.0 && f.out[2].dotted(v.minus(f.p[2])) <= 0.0
+}
+
+@inline(always)
+fn Facet.few(f: Facet) -> Few { corners_of(f.p) }
+
+@inline(always)
+fn corners_of(p: [math.Vec3; 3]) -> Few {
+    let c = Few { n: 3 }
+    c.p[0] = p[0]
+    c.p[1] = p[1]
+    c.p[2] = p[2]
+    c
+}
+
+/// Where a line enters a triangle from its solid side.
+fn ray_triangle(p: [math.Vec3; 3], from: math.Vec3, to: math.Vec3, limit: f32) -> Option<CastHit> {
+    let d = to.minus(from)
+    let n = p[1].minus(p[0]).crossed(p[2].minus(p[0]))
+    let speed = n.dotted(d)
+    if !(speed < 0.0) { return .None }
+    let t = n.dotted(p[0].minus(from)) / speed
+    if !(t >= 0.0) || t > limit { return .None }
+    // Seen from the start of the line, the corners must go round it. Edges belong to both sides.
+    let a = p[0].minus(from)
+    let b = p[1].minus(from)
+    let c = p[2].minus(from)
+    if d.dotted(edge_cross(a, b)) > 0.0 || d.dotted(edge_cross(b, c)) > 0.0 || d.dotted(edge_cross(c, a)) > 0.0 { return .None }
+    .Some(CastHit { fraction: t, point: along(from, t, d), normal: unit(n) })
+}
+
+/// `a` cross `b` with the same bits, but for the sign, as `b` cross `a`: then a line cannot slip
+/// between two triangles that share the edge.
+@inline(always)
+fn edge_cross(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    if a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z))) { a.crossed(b) } else { b.crossed(a).negated() }
+}
+
+/// The first triangle a line enters. Of equally near ones the first in number.
+fn Mesh.ray(m: Mesh, from: math.Vec3, to: math.Vec3, limit: f32) -> Option<CastHit> {
+    let best: Option<CastHit> = .None
+    let near = limit
+    let which = physics.NONE
+    let walk = m.trail(from, to, math.Vec3.ZERO)
+    loop {
+        let i = walk.next(m, near)
+        if i == physics.NONE { break }
+        if ray_triangle(m.corners(i), from, to, near) is .Some(h) {
+            if h.fraction < near || i < which || which == physics.NONE {
+                near = h.fraction
+                which = i
+                best = .Some(h)
+            }
+        }
+    }
+    best
+}
+
+/// The first triangle that something of size `half` around its middle meets on its way. If `skips`,
+/// those it overlaps at the start do not count.
+fn Mesh.cast<B: Cloud>(m: Mesh, b: B, rb: f32, at: Pose, way: math.Vec3, area: Aabb, limit: f32, skips: bool) -> Option<CastHit> {
+    let half = area.hi.minus(area.lo).times(0.5)
+    let from = area.lo.plus(half)
+    let best: Option<CastHit> = .None
+    let near = limit
+    let which = physics.NONE
+    let walk = m.trail(from, from.plus(way), half.plus(vec(physics.SLOP, physics.SLOP, physics.SLOP)))
+    loop {
+        let i = walk.next(m, near)
+        if i == physics.NONE { break }
+        let p = m.corners(i)
+        let n = p[1].minus(p[0]).crossed(p[2].minus(p[0]))
+        if cast_cloud<Few, B>(corners_of(p), 0.0, b, rb, at, way, near) is .Some(h) {
+            // From behind there is nothing to hit.
+            if h.normal != math.Vec3.ZERO && h.normal.dotted(n) < 0.0 { continue }
+            if skips && h.fraction == 0.0 && h.normal == math.Vec3.ZERO { continue }
+            if h.fraction < near || i < which || which == physics.NONE {
+                near = h.fraction
+                which = i
+                best = .Some(h)
+            }
+        }
+    }
+    best
+}
+
+/// Whether some triangle comes within `rb` of a solid.
+fn Mesh.meets<B: Cloud>(m: Mesh, b: B, rb: f32, at: Pose, area: Aabb) -> bool {
+    let walk = m.crawl(area)
+    loop {
+        let i = walk.next(m)
+        if i == physics.NONE { return false }
+        if distance<Few, B>(corners_of(m.corners(i)), b, at).distance <= rb { return true }
+    }
+}

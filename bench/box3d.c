@@ -86,7 +86,7 @@ int main( int argc, char** argv )
 			d.isBullet = next() > 0.0f;
 			bodies[n++] = b3CreateBody( w, &d );
 		}
-		else if ( op <= 4 )
+		else if ( op <= 4 || op == 8 || op == 9 )
 		{
 			b3ShapeDef d = b3DefaultShapeDef();
 			d.baseMaterial.friction = next();
@@ -118,6 +118,38 @@ int main( int argc, char** argv )
 				t.q = quat();
 				b3BoxHull s = b3MakeTransformedBoxHull( h.x, h.y, h.z, t );
 				b3CreateHullShape( b, &d, &s.base );
+			}
+			else if ( op == 8 )
+			{
+				b3MeshDef m = { 0 };
+				m.vertexCount = (int)next();
+				m.triangleCount = (int)next();
+				m.identifyEdges = true;
+				m.vertices = malloc( m.vertexCount * sizeof( b3Vec3 ) );
+				m.indices = malloc( m.triangleCount * 3 * sizeof( int32_t ) );
+				for ( int i = 0; i < m.vertexCount; ++i ) m.vertices[i] = v3();
+				for ( int i = 0; i < 3 * m.triangleCount; ++i ) m.indices[i] = (int)next();
+				b3CreateMeshShape( b, &d, b3CreateMesh( &m, NULL, 0 ), (b3Vec3){ 1.0f, 1.0f, 1.0f } );
+			}
+			else if ( op == 9 )
+			{
+				b3HeightFieldDef h = { 0 };
+				h.countX = (int)next();
+				h.countZ = (int)next();
+				h.scale.x = next();
+				h.scale.y = 1.0f;
+				h.scale.z = next();
+				int k = h.countX * h.countZ;
+				h.heights = malloc( k * sizeof( float ) );
+				h.materialIndices = calloc( k, 1 );
+				h.globalMinimumHeight = 1e6f, h.globalMaximumHeight = -1e6f;
+				for ( int i = 0; i < k; ++i )
+				{
+					h.heights[i] = next();
+					h.globalMinimumHeight = b3MinFloat( h.globalMinimumHeight, h.heights[i] );
+					h.globalMaximumHeight = b3MaxFloat( h.globalMaximumHeight, h.heights[i] );
+				}
+				b3CreateHeightFieldShape( b, &d, b3CreateHeightField( &h ) );
 			}
 			else
 			{
@@ -184,6 +216,22 @@ int main( int argc, char** argv )
 				d.enableConeLimit = has_cone, d.coneAngle = cone;
 				d.enableTwistLimit = limit, d.lowerTwistAngle = low, d.upperTwistAngle = high;
 				b3CreateSphericalJoint( w, &d );
+			}
+			else if ( kind == 5 )
+			{
+				b3WheelJointDef d = b3DefaultWheelJointDef();
+				d.base.bodyIdA = a, d.base.bodyIdB = b, d.base.localFrameA = fa, d.base.localFrameB = fb;
+				d.base.collideConnected = collide;
+				d.enableSuspensionSpring = spring, d.suspensionHertz = hertz, d.suspensionDampingRatio = damping;
+				d.enableSuspensionLimit = limit, d.lowerSuspensionLimit = low, d.upperSuspensionLimit = high;
+				d.enableSpinMotor = motor, d.spinSpeed = speed, d.maxSpinTorque = most;
+				d.enableSteering = next() > 0.0f;
+				if ( d.enableSteering )
+				{
+					d.targetSteeringAngle = next(), d.steeringHertz = next(), d.steeringDampingRatio = next();
+					d.maxSteeringTorque = next();
+				}
+				b3CreateWheelJoint( w, &d );
 			}
 			else
 			{

@@ -88,16 +88,25 @@ class Solid:
         s.mat(4, m); s.w += [len(pts)]
         for p in pts: s.w += p
 
-    def joint(s, kind, a, b, pa=(0, 0, 0), pb=(0, 0, 0), qa=STILL, qb=STILL, collide=False, length=1.0, limits=None, motor=None, spring=None, cone=None):
+    def mesh(s, pts, tris, **m):
+        s.mat(8, m); s.w += [len(pts), len(tris)]
+        for p in pts: s.w += p
+        for t in tris: s.w += t
+
+    def heights(s, cols, rows, step, h, **m):
+        s.mat(9, m); s.w += [cols, rows, step, step, *h]
+
+    def joint(s, kind, a, b, pa=(0, 0, 0), pb=(0, 0, 0), qa=STILL, qb=STILL, collide=False, length=1.0, limits=None, motor=None, spring=None, cone=None, steer=None):
         s.w += [6, kind, a, b, *pa, *qa, *pb, *qb, collide, length]
         for x, n in ((limits, 2), (motor, 2), (spring, 3), (cone, 1)):
             s.w += [1, *x] if x else [0] * (n + 1)
+        if kind == WHEEL: s.w += [1, *steer] if steer else [0]
 
     def ray(s, a, b):
         s.w += [7, *a, *b]
 
 
-HINGE, DISTANCE, SLIDER, WELD, BALL = range(5)
+HINGE, DISTANCE, SLIDER, WELD, BALL, WHEEL = range(6)
 STATIC, KINEMATIC, DYNAMIC = range(3)
 
 
@@ -295,6 +304,31 @@ def rays3(n=10000, m=10000, half=40):
     return s
 
 
+def grid(cols, rows, step, h):
+    """The triangles of a grid of heights, cut as both engines cut height fields."""
+    at = lambda c, r: r * cols + c
+    pts = [(c * step, h[at(c, r)], r * step) for r in range(rows) for c in range(cols)]
+    return pts, [t for r in range(rows - 1) for c in range(cols - 1)
+                 for t in ((at(c, r), at(c, r + 1), at(c + 1, r)), (at(c + 1, r + 1), at(c + 1, r), at(c, r + 1)))]
+
+
+def hills(cols, rows, step, high):
+    return [high * (math.sin(c * step * .5) * math.cos(r * step * .4) + .3 * math.sin(c * step * 1.7 + r * step * 1.3)) for r in range(rows) for c in range(cols)]
+
+
+def terrain(n=5000, as_mesh=False):
+    """The shapes of `mix` fall on hills of 80,000 triangles and roll into the valleys."""
+    r = random.Random(1)
+    s = Solid(); wide = 64; size = 201; step = .5
+    s.body(STATIC, (-50, 0, -50)); h = hills(size, size, step, 1.5)
+    if as_mesh: s.mesh(*grid(size, size, step, h))
+    else: s.heights(size, size, step, h)
+    for i in range(n):
+        l, p = divmod(i, wide * wide); z, x = divmod(p, wide)
+        s.body(DYNAMIC, ((x + .5) * 1.2 - wide * .6 + r.uniform(-.05, .05), 3 + l * 1.25, (z + .5) * 1.2 - wide * .6), some_turn(r)); some_solid(s, r, i % 4)
+    return s
+
+
 # Small scenes in which the exact motion is compared.
 def small():
     yield "fall", (s := Flat()); s.body(DYNAMIC, 0, 100, v=(3, 0), w=1); s.box(.5, .3, (.2, .1))
@@ -327,6 +361,11 @@ def small():
     yield "fast", (s := Flat()); s.body(STATIC, 0, 0); s.segment((0, -50), (0, 50)); s.body(DYNAMIC, -10, 0, v=(250, 3), w=5); s.box(.2, .1)
     s.body(DYNAMIC, -10, 5, v=(250, 3), w=5); s.circle(.1)
     yield "platform", (s := Flat()); s.body(KINEMATIC, 0, 0, v=(1, .5)); s.box(3, .2); s.body(DYNAMIC, 0, .8); s.box(.5, .5)
+    yield "wheel_all", (s := Flat()); a = s.body(STATIC, 0, 0); b = s.body(DYNAMIC, .3, .1); s.circle(.5)
+    s.joint(WHEEL, a, b, (0, 0), (0, 0), aa=1.4, limits=(-.5, .5), motor=(5, 3), spring=(2, .3, 0))
+    yield "car", (s := Flat()); s.body(STATIC, 0, 0); s.segment((-20, 0), (200, 0)); s.segment((5, 0), (9, 1)); c = s.body(DYNAMIC, 0, 1.2); s.box(1.5, .3)
+    for x in (-1, 1):
+        b = s.body(DYNAMIC, x, .6); s.circle(.4, f=1.5); s.joint(WHEEL, c, b, (x, -.6), (0, 0), aa=math.pi / 2, limits=(-.3, .3), motor=(-15, 5), spring=(4, .7, 0))
     yield "settle", mix(60, sleep=True)
     yield "ray_field", rays(3000)
 
@@ -367,6 +406,27 @@ def small3():
     yield "fast", (s := Solid(gravity=(0, 0, 0))); s.body(STATIC, (0, 0, 0)); s.box(.05, 50, 50); s.body(DYNAMIC, (-10, 0, 0), v=(250, 3, 0), w=(0, 0, 5)); s.box(.2, .1, .1)
     s.body(DYNAMIC, (-10, 5, 0), v=(250, 3, 0), w=(5, 0, 0)); s.sphere(.1)
     yield "platform", (s := Solid()); s.body(KINEMATIC, (0, 0, 0), v=(1, .5, 0)); s.box(3, .2, 3); s.body(DYNAMIC, (0, .8, 0)); s.box(.5, .5, .5)
+    yield "wheel_all", (s := Solid()); a = s.body(STATIC, (0, 0, 0)); b = s.body(DYNAMIC, (.1, .2, 0)); s.capsule((0, 0, -.1), (0, 0, .1), .5); q = turned((0, 0, 1), 1.4)
+    s.joint(WHEEL, a, b, qa=q, limits=(-.5, .5), motor=(5, 3), spring=(2, .3, 0), steer=(.4, 3, .7, 50))
+    yield "wheel_straight", (s := Solid()); a = s.body(STATIC, (0, 0, 0)); b = s.body(DYNAMIC, (.1, .2, 0), w=(0, .5, 0)); s.box(.5, .4, .1); s.joint(WHEEL, a, b, qa=q, motor=(5, 3), spring=(2, .3, 0))
+    # All its wheels steer, since Box3D 0.1.0 applies the motor of a wheel that does not steer twice.
+    yield "car", (s := Solid()); floor(s); c = s.body(DYNAMIC, (0, 1.1, 0)); s.box(1.5, .3, .6)
+    for x in (-1, 1):
+        for z in (-.8, .8):
+            b = s.body(DYNAMIC, (x, .5, z)); s.sphere(.4, f=1.5)
+            s.joint(WHEEL, c, b, (x, -.6, z), qa=turned((0, 0, 1), math.pi / 2), limits=(-.3, .3), motor=(-8, 5), spring=(4, .7, 0), steer=(.3 if x > 0 else 0, 5, 1, 1000))
+    plate = [0.0] * 441
+    for name, lay in (("mesh", lambda s, h: s.mesh(*grid(21, 21, 1, h))), ("heights", lambda s, h: s.heights(21, 21, 1, h))):
+        for what, add in (("box", lambda: s.box(.5, .5, .5)), ("ball", lambda: s.sphere(.5)), ("capsule", lambda: s.capsule((-.5, 0, 0), (.5, 0, 0), .25)), ("hull", lambda: s.hull(ball_points(random.Random(4), 12, .5)))):
+            s = Solid(); s.body(STATIC, (-10, 0, -10)); lay(s, plate); s.body(DYNAMIC, (.21, .8, .32), turned((1, .5, .3), .1), v=(1, 0, .4)); add()
+            yield f"{name}_{what}", s
+    yield "mesh_slope", (s := Solid()); q = turned((0, 0, 1), .4); s.body(STATIC, (0, 0, 0), q); p, t = grid(41, 41, 1, [0.0] * 1681); s.mesh([(x - 20, y, z - 20) for x, y, z in p], t)
+    s.body(DYNAMIC, (-.505 * math.sin(.4), .505 * math.cos(.4), 0), q); s.box(.5, .5, .5, f=.3)
+    yield "mesh_stack", (s := Solid()); s.body(STATIC, (-10, 0, -10)); s.mesh(*grid(21, 21, 1, plate))
+    for i in range(6): s.body(DYNAMIC, (.01 * i + .13, .51 + i * 1.02, .17)); s.box(.5, .5, .5)
+    yield "mesh_fast", (s := Solid(gravity=(0, 0, 0))); s.body(STATIC, (-10, 0, -10)); s.mesh(*grid(21, 21, 1, plate)); s.body(DYNAMIC, (0.1, 10, .2), v=(0, -250, 0)); s.sphere(.1)
+    yield "hills", (s := Solid()); s.body(STATIC, (-10, 0, -10)); s.heights(41, 41, .5, hills(41, 41, .5, .7))
+    for i in range(36): s.body(DYNAMIC, (i % 6 * 2 - 5, 2, i // 6 * 2 - 5)); some_solid(s, random.Random(i), i % 4)
     yield "settle", mix3(60, 4, sleep=True)
     yield "ray_field", rays3(3000, 3000, 25)
 
@@ -375,7 +435,7 @@ BIG = {"large_pyramid": (large_pyramid, 500), "many_pyramids": (many_pyramids, 2
        "tumbler": (tumbler, 750), "mix": (mix, 600), "sleep": (asleep, 500), "rays": (rays, 10)}
 
 BIG3 = {"large_pyramid": (large_pyramid3, 500), "many_pyramids": (many_pyramids3, 200), "joint_grid": (joint_grid3, 500),
-        "washer": (washer, 500), "mix": (mix3, 600), "sleep": (asleep3, 500), "rays": (rays3, 10)}
+        "washer": (washer, 500), "mix": (mix3, 600), "heights": (terrain, 600), "mesh": (lambda: terrain(as_mesh=True), 600), "sleep": (asleep3, 500), "rays": (rays3, 10)}
 
 if __name__ == "__main__":
     out = sys.argv[1]

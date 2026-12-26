@@ -272,6 +272,12 @@ pub fn World.at_point(w: World, point: math.Vec2, lens: physics.Lens, mut out: V
 /// It stops about 5 mm early. Something it overlaps at the start is a hit at 0 without a normal.
 pub fn World.shape_cast(w: World, shape: Shape, at: Pose, way: math.Vec2, lens: physics.Lens) -> Option<RayHit> {
     if (try shape.check()).is_err() || !is_pose(at) || !is_sane(way) { return .None }
+    w.cast_shape(shape, at, way, lens, false)
+}
+
+/// [[World.shape_cast]] for good numbers. If `skips`, what overlaps the shape at the start is as if it
+/// were not there.
+fn World.cast_shape(w: World, shape: Shape, at: Pose, way: math.Vec2, lens: physics.Lens, skips: bool) -> Option<RayHit> {
     let best: Option<RayHit> = .None
     let limit: f32 = 1.0
     let mine = shape.outline()
@@ -289,6 +295,10 @@ pub fn World.shape_cast(w: World, shape: Shape, at: Pose, way: math.Vec2, lens: 
                     if w.is_seen(n.right, lens) {
                         let pose = w.bodies[w.shapes[n.right].body].pose
                         if cast_outline(w.shape_at(n.right).outline(), mine, pose.to(at), pose.q.undo(way), limit) is .Some(h) {
+                            if skips && ((h.fraction == 0.0 && h.normal == math.Vec2.ZERO) || w.is_behind(w.shapes[n.right], h.normal)) {
+                                i = walk.next()
+                                continue
+                            }
                             let id = physics.ShapeId.of(w.shape_slots, n.right)
                             let is_nearer = match best {
                                 .Some(b) => h.fraction < b.fraction || (h.fraction == b.fraction && id.index() < b.shape.index())
@@ -311,6 +321,13 @@ pub fn World.shape_cast(w: World, shape: Shape, at: Pose, way: math.Vec2, lens: 
         }
     }
     best
+}
+
+/// Whether a hit is on the side of a link that does not collide.
+fn World.is_behind(w: World, row: ShapeRow, n: math.Vec2) -> bool {
+    if !(row.form is .Link) { return false }
+    let k = w.links.items[row.at]
+    n.dotted(right_of(k.b.minus(k.a))) < 0.0
 }
 
 /// Two touching shapes and where they touch.

@@ -6,6 +6,9 @@ layer Pool: Hands needs { std.tasks.Tasks } {
     fn searches(w: World, crew: Crew, job: Job, mut items: [physics.Search]) {
         std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics.Search]| { w.do_searches(crew, job, i, mut c) })
     }
+    fn grounds(w: World, crew: Crew, job: Job, mut items: [Ground]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [Ground]| { w.do_grounds(crew, job, i, mut c) })
+    }
     fn contacts(w: World, crew: Crew, job: Job, mut items: [Contact]) {
         std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [Contact]| { w.do_contacts(crew, job, i, mut c) })
     }

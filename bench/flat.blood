@@ -65,7 +65,7 @@ fn run2(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs
         } else if op == 6 {
             let kind = t.next()
             let d = physics2.JointDef {
-                kind: if kind == 0.0 { .Hinge } else if kind == 1.0 { .Distance } else if kind == 2.0 { .Slider } else { .Weld }
+                kind: if kind == 0.0 { .Hinge } else if kind == 1.0 { .Distance } else if kind == 2.0 { .Slider } else if kind == 3.0 { .Weld } else { .Wheel }
                 a: bodies[t.next().to_u64()], b: bodies[t.next().to_u64()],
             }
             d.at_a.p = t.v2()

@@ -22,6 +22,8 @@ pub enum Shape {
     Box { half: math.Vec3, at: Pose }
     /// A convex solid from [[World.add_hull]].
     Hull(HullId)
+    /// Ground or walls of triangles from [[World.add_mesh]]. On static bodies only.
+    Mesh(MeshId)
 }
 
 /// A sphere around the body's origin.
@@ -36,8 +38,8 @@ pub fn box(half_x: f32, half_y: f32, half_z: f32) -> Shape { .Box { half: vec(ha
 /// A box somewhere else on the body.
 pub fn box_at(half_x: f32, half_y: f32, half_z: f32, at: Pose) -> Shape { .Box { half: vec(half_x, half_y, half_z), at: at } }
 
-/// Why a shape cannot be used, if so. A hull was checked when it was built; whether the world still
-/// has it is not checked here.
+/// Why a shape cannot be used, if so. Hulls and meshes were checked when they were built; whether the
+/// world still has them is not checked here.
 pub fn Shape.check(s: Shape) fails { physics.Refused } {
     match s {
         .Sphere { center, radius } => {
@@ -52,7 +54,7 @@ pub fn Shape.check(s: Shape) fails { physics.Refused } {
             if !is_sane(half) || !is_pose(at) { fail .BadNumber }
             if half.x < physics.SLOP || half.y < physics.SLOP || half.z < physics.SLOP { fail .BadShape }
         }
-        .Hull(_) => {}
+        .Hull(_) | .Mesh(_) => {}
     }
 }
 
@@ -113,6 +115,18 @@ fn hull_bounds(h: Hull, at: Pose) -> Aabb {
         hi[a] = most
     }
     Aabb { lo: vec(lo[0], lo[1], lo[2]).plus(at.p), hi: vec(hi[0], hi[1], hi[2]).plus(at.p) }
+}
+
+/// The box around a box that has been moved.
+fn moved_box(b: Aabb, at: Pose) -> Aabb {
+    let r = Turn.new(at.q)
+    let half = b.hi.minus(b.lo).times(0.5)
+    let c = r.apply(b.lo.plus(half)).plus(at.p)
+    let e = vec(
+        r.x.x.abs() * half.x + r.y.x.abs() * half.y + r.z.x.abs() * half.z, r.x.y.abs() * half.x + r.y.y.abs() * half.y + r.z.y.abs() * half.z,
+        r.x.z.abs() * half.x + r.y.z.abs() * half.y + r.z.z.abs() * half.z,
+    )
+    Aabb { lo: c.minus(e), hi: c.plus(e) }
 }
 
 /// The point of the line from `a` to `b` closest to `v`.

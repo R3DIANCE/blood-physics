@@ -35,6 +35,8 @@ impl Field for Alone {
 /// body that moves, so no two threads want different things from a row; the atomic cells make that
 /// safe without the compiler having to know. They are read and written in no particular order,
 /// which costs hardly more than plain memory: the stages in [[relay]] keep threads in step.
+/// Row 0 belongs to all static bodies and stays as [[Field.set_row]] left it. Every contact with the
+/// ground would write the same zeros there, and the threads would wait for each other's.
 @derive(Copy)
 pub struct Window { pub cells: [std.sync.Atomic<u64>] }
 
@@ -71,6 +73,7 @@ impl Field for Window {
     }
     @inline(always)
     fn set_row6(f: Window, mut _: [[f32; 8]], i: u64, v: simd<f32, 8>) {
+        if i == 0 { return }
         let x = store(v)
         f.cells[4 * i].store(pair(x[0], x[1]), .Relaxed)
         f.cells[4 * i + 1].store(pair(x[2], x[3]), .Relaxed)
@@ -78,6 +81,7 @@ impl Field for Window {
     }
     @inline(always)
     fn set_row4(f: Window, mut _: [[f32; 8]], i: u64, v: simd<f32, 8>) {
+        if i == 0 { return }
         let x = store(v)
         f.cells[4 * i].store(pair(x[0], x[1]), .Relaxed)
         f.cells[4 * i + 1].store(pair(x[2], x[3]), .Relaxed)

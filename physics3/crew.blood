@@ -12,6 +12,8 @@ pub service Hands {
     fn width() -> u64
     /// [[World.do_searches]] for every piece of `job.size` items, counted from 0.
     fn searches(w: World, crew: Crew, job: Job, mut items: [physics.Search])
+    /// [[World.do_grounds]]
+    fn grounds(w: World, crew: Crew, job: Job, mut items: [Ground])
     /// [[World.do_contacts]] for every piece.
     fn contacts(w: World, crew: Crew, job: Job, mut items: [Contact])
     /// [[World.do_joints]] for every piece.
@@ -211,6 +213,9 @@ fn World.collide_with(mut w: World, mut crew: Crew) needs { Hands } {
     w.gone.clear()
     w.changed.clear()
     w.recycled = 0
+    w.survey_with(crew)
+    // Patches may have been added.
+    n = w.net.active_contacts.len()
     crew.need_marks(n)
     let contacts = std.mem.take(mut w.contacts)
     Hands.contacts(w, crew, Job { size: crew.piece(contacts.len()) }, mut contacts[0..])
@@ -218,6 +223,24 @@ fn World.collide_with(mut w: World, mut crew: Crew) needs { Hands } {
     let marks = crew.marks[0..]
     for k in 0..n { w.note(w.net.active_contacts[k], marks[k].load(.Relaxed)) }
     w.settle_touches()
+}
+
+/// [[World.survey_all]] in pieces.
+fn World.survey_with(mut w: World, crew: Crew) needs { Hands } {
+    if w.ground_slots.live() * 8 < crew.few() { w.survey_all(); return }
+    let grounds = std.mem.take(mut w.grounds)
+    Hands.grounds(w, crew, Job { size: crew.piece(grounds.len()) }, mut grounds[0..])
+    w.grounds = move grounds
+    for g in 0..w.grounds.len() { if w.is_trodden(g.to_u32(), w.grounds[g]) { w.add_patches(g.to_u32()) } }
+}
+
+/// Finds where some of the shapes on meshes touch them.
+pub fn World.do_grounds(w: World, _: Crew, job: Job, piece: u64, mut c: [Ground]) {
+    let cuts = Cuts {}
+    let heaps = Heaps {}
+    for k in 0..c.len() {
+        if w.is_trodden((piece * job.size + k).to_u32(), c[k]) { w.survey(mut c[k], mut cuts, mut heaps) }
+    }
 }
 
 /// Works out some of the contacts, or keeps what they carried.

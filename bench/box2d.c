@@ -182,6 +182,13 @@ int main( int argc, char** argv )
 				d.lowerTranslation = low, d.upperTranslation = high, d.maxMotorForce = most, d.targetTranslation = target;
 				b2CreatePrismaticJoint( w, &d );
 			}
+			else if ( kind == 5 )
+			{
+				b2WheelJointDef d = b2DefaultWheelJointDef();
+				COMMON;
+				d.lowerTranslation = low, d.upperTranslation = high, d.maxMotorTorque = most;
+				b2CreateWheelJoint( w, &d );
+			}
 			else
 			{
 				b2WeldJointDef d = b2DefaultWeldJointDef();

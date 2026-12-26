@@ -18,6 +18,9 @@ pub enum JointKind {
     Weld
     /// Drives the speed between the bodies with a limited force; a spring pulls the frames together.
     Motor
+    /// B is a wheel: it turns about its own z axis and moves along the x axis of A's frame, its
+    /// suspension, on `spring` and within `limits`. `motor` turns it and `steer` turns the axle.
+    Wheel
 }
 
 @derive(Copy, Eq, Show)
@@ -39,8 +42,20 @@ pub struct Motor {
 pub struct Spring {
     pub hertz: f32
     pub damping: f32 = 0.7
-    /// For a hinge or a slider. A ball, a weld and a motor pull the frames together.
+    /// For a hinge, a slider or a wheel. A ball, a weld and a motor pull the frames together.
     pub target: f32 = 0.0
+}
+
+/// Turns the axle of a `Wheel` about the suspension, on a spring.
+@derive(Copy, Eq, Show)
+pub struct Steer {
+    /// Where to, in radians, counterclockwise about the x axis of A's frame.
+    pub angle: f32 = 0.0
+    pub hertz: f32 = 10.0
+    pub damping: f32 = 1.0
+    /// The most torque for it.
+    pub max: f32 = 1_000_000.0
+    pub limits: Option<Limits> = .None
 }
 
 /// A joint to be. [[World.joint_at]] makes one from a world position.
@@ -57,13 +72,15 @@ pub struct JointDef {
     pub collide: bool = false
     /// `Distance` only.
     pub length: f32 = 1.0
-    /// Radians for a hinge and for the twist of a ball, metres for a slider and a distance.
+    /// Radians for a hinge and for the twist of a ball, metres for a slider, a wheel and a distance.
     pub limits: Option<Limits> = .None
     /// `Ball` only: how far the z axes may lean apart, in radians.
     pub cone: Option<f32> = .None
-    /// For a distance, a hinge and a slider.
+    /// For a distance, a hinge, a slider and a wheel, which it turns.
     pub motor: Option<Motor> = .None
     pub spring: Option<Spring> = .None
+    /// `Wheel` only. Without it the axle keeps its direction.
+    pub steer: Option<Steer> = .None
     /// `Motor` only: the wanted velocity of B seen from A, in A's frame, and the most force for it.
     pub velocity: math.Vec3 = math.Vec3.ZERO
     pub max_force: f32 = 0.0
@@ -133,6 +150,7 @@ struct Fix {
     turn_mass: Inertia
     soft: physics.Soft
     spring: physics.Soft
+    steer: physics.Soft
 }
 
 /// The velocities of both bodies.
@@ -236,12 +254,43 @@ fn Load.total(j: Load, kind: JointKind, k: Arms) -> (math.Vec3, math.Vec3, math.
             // The force acts at the anchor of B.
             (p, k.ra.plus(k.d).crossed(p).plus(j.angular), k.rb.crossed(p).plus(j.angular))
         }
+        .Wheel => {
+            let p = rotate(k.qa, vec(j.spring + j.low - j.high, j.linear.y, j.linear.z))
+            let (x, y) = hinge_axes(k)
+            let s = Steering.of(k)
+            let turn = s.axle.times(j.motor).plus(x.times(j.angular.x)).plus(y.times(j.angular.y)).plus(s.lean.times(j.angular.z)).plus(s.axis.times(j.pull.x + j.pull.y - j.pull.z))
+            (p, k.ra.plus(k.d).crossed(p).plus(turn), k.rb.crossed(p).plus(turn))
+        }
         .Weld => (j.linear, k.ra.crossed(j.linear).plus(j.angular), k.rb.crossed(j.linear).plus(j.angular))
         .Motor => {
             let p = j.linear.plus(j.drive)
             let turn = j.angular.plus(j.whirl)
             (p, k.ra.crossed(p).plus(turn), k.rb.crossed(p).plus(turn))
         }
+    }
+}
+
+/// The axle of a wheel in world directions.
+@derive(Copy)
+struct Steering {
+    axle: math.Vec3
+    /// Turning about it tilts the axle along the suspension, which must not happen.
+    lean: math.Vec3
+    /// Turning about it steers by as much.
+    axis: math.Vec3
+    angle: f32
+    /// How far the axle leans, about its sine.
+    error: f32
+}
+
+@inline(always)
+fn Steering.of(k: Arms) -> Steering {
+    // The axle seen from A's frame, where the suspension is x and straight ahead means z.
+    let z = rotate(k.rel, vec(0.0, 0.0, 1.0))
+    let n = over(z.y * z.y + z.z * z.z)
+    Steering {
+        axle: rotate(k.qa, z), lean: rotate(k.qa, vec(0.0, z.z, -z.y)), axis: rotate(k.qa, vec(1.0, -z.x * z.y * n, -z.x * z.z * n)),
+        angle: physics.atan2(-z.y, z.z), error: z.x,
     }
 }
 
@@ -349,7 +398,7 @@ fn Load.solve_line(mut j: Load, def: JointDef, s: Fix, mut m: Moving, e: Line, p
         }
     }
     if def.motor is .Some(motor) {
-        if !(s.kind is .Ball) {
+        if !(s.kind is .Ball) && !(s.kind is .Wheel) {
             let new = physics.within(j.motor + mass * (motor.speed - e.speed(m)), -h * motor.max, h * motor.max)
             let d = new - j.motor
             j.motor = new
@@ -366,6 +415,72 @@ fn Load.solve_line(mut j: Load, def: JointDef, s: Fix, mut m: Moving, e: Line, p
         j.high = high
         if u != 0.0 { m.along_line(s, e, u) }
     }
+}
+
+/// Holds B on the x axis of A's frame.
+@inline(always)
+fn Load.hold_across(mut j: Load, s: Fix, mut m: Moving, k: Arms, use_bias: bool) {
+    let arm = k.ra.plus(k.d)
+    let y = rotate(k.qa, vec(0.0, 1.0, 0.0))
+    let z = rotate(k.qa, vec(0.0, 0.0, 1.0))
+    let ey = Line { p: y, la: arm.crossed(y), lb: k.rb.crossed(y) }
+    let ez = Line { p: z, la: arm.crossed(z), lb: k.rb.crossed(z) }
+    let sum = s.ma.mass + s.mb.mass
+    let ia = s.ma.inertia
+    let ib = s.mb.inertia
+    let k11 = sum + ey.la.dotted(ia.apply(ey.la)) + ey.lb.dotted(ib.apply(ey.lb))
+    let k12 = ey.la.dotted(ia.apply(ez.la)) + ey.lb.dotted(ib.apply(ez.lb))
+    let k22 = sum + ez.la.dotted(ia.apply(ez.la)) + ez.lb.dotted(ib.apply(ez.lb))
+    let bias = if use_bias { s.soft.bias } else { 0.0 }
+    let (py, pz) = solve2(k11, k12, k22, ey.speed(m) + bias * y.dotted(k.d), ez.speed(m) + bias * z.dotted(k.d))
+    let mass = if use_bias { s.soft.mass } else { 1.0 }
+    let rest = if use_bias { s.soft.impulse } else { 0.0 }
+    let dy = -mass * py - rest * j.linear.y
+    let dz = -mass * pz - rest * j.linear.z
+    j.linear = vec(0.0, j.linear.y + dy, j.linear.z + dz)
+    m.along_line(s, ey, dy)
+    m.along_line(s, ez, dz)
+}
+
+/// Keeps the z axes of both frames together: x and y of the rotation between them are zero.
+@inline(always)
+fn Load.hold_axis(mut j: Load, s: Fix, mut m: Moving, k: Arms, use_bias: bool) {
+    let (x, y) = hinge_axes(k)
+    let ex = s.ease.apply(x)
+    let ey = s.ease.apply(y)
+    let speed = m.wb.minus(m.wa)
+    let k11 = x.dotted(ex)
+    let k22 = y.dotted(ey)
+    let bias = if use_bias { s.soft.bias } else { 0.0 }
+    let (px, py) = solve2(k11, x.dotted(ey), k22, speed.dotted(x) + bias * k.rel.x, speed.dotted(y) + bias * k.rel.y)
+    let mass = if use_bias { s.soft.mass } else { 1.0 }
+    let rest = if use_bias { s.soft.impulse } else { 0.0 }
+    let dx = -mass * px - rest * j.angular.x
+    let dy = -mass * py - rest * j.angular.y
+    j.angular = vec(j.angular.x + dx, j.angular.y + dy, 0.0)
+    m.twist(s, x.times(dx).plus(y.times(dy)))
+}
+
+/// Turns the axle of a wheel towards the wanted angle and keeps it across the suspension.
+fn Load.steer(mut j: Load, t: Steer, s: Fix, mut m: Moving, g: Steering, h: f32, inv_h: f32, use_bias: bool) {
+    let e = Line { p: math.Vec3.ZERO, la: g.axis, lb: g.axis }
+    let mass = e.mass(s)
+    let new = physics.within(
+        j.pull.x - s.steer.mass * mass * (e.speed(m) + s.steer.bias * physics.unwind(g.angle - t.angle)) - s.steer.impulse * j.pull.x, -h * t.max, h * t.max)
+    m.along_line(s, e, new - j.pull.x)
+    j.pull.x = new
+    if t.limits is .Some(l) {
+        let low = limit(j.pull.y, g.angle - l.low, e.speed(m), mass, s.soft, use_bias, inv_h)
+        m.along_line(s, e, low - j.pull.y)
+        j.pull.y = low
+        let high = limit(j.pull.z, l.high - g.angle, -e.speed(m), mass, s.soft, use_bias, inv_h)
+        m.along_line(s, e, j.pull.z - high)
+        j.pull.z = high
+    }
+    let u = Line { p: math.Vec3.ZERO, la: g.lean, lb: g.lean }
+    let d = if use_bias { -s.soft.mass * u.mass(s) * (u.speed(m) + s.soft.bias * g.error) - s.soft.impulse * j.angular.z } else { -u.mass(s) * u.speed(m) }
+    j.angular = vec(0.0, 0.0, j.angular.z + d)
+    m.along_line(s, u, d)
 }
 
 fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32, inv_h: f32, use_bias: bool) {
@@ -390,21 +505,7 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
         .Hinge => {
             let z = rotate(k.qa, vec(0.0, 0.0, 1.0))
             if !s.is_plain { j.solve_line(def, s, mut m, Line { p: math.Vec3.ZERO, la: z, lb: z }, twist_of(k.rel), def.limits, h, inv_h, use_bias) }
-            // The z axes stay together: x and y of the rotation between the frames are zero.
-            let (x, y) = hinge_axes(k)
-            let ex = s.ease.apply(x)
-            let ey = s.ease.apply(y)
-            let speed = m.wb.minus(m.wa)
-            let k11 = x.dotted(ex)
-            let k22 = y.dotted(ey)
-            let bias = if use_bias { s.soft.bias } else { 0.0 }
-            let (px, py) = solve2(k11, x.dotted(ey), k22, speed.dotted(x) + bias * k.rel.x, speed.dotted(y) + bias * k.rel.y)
-            let mass = if use_bias { s.soft.mass } else { 1.0 }
-            let rest = if use_bias { s.soft.impulse } else { 0.0 }
-            let dx = -mass * px - rest * j.angular.x
-            let dy = -mass * py - rest * j.angular.y
-            j.angular = vec(j.angular.x + dx, j.angular.y + dy, 0.0)
-            m.twist(s, x.times(dx).plus(y.times(dy)))
+            j.hold_axis(s, mut m, k, use_bias)
             j.linear = solve_point(mut m, s, k, j.linear, s.soft, use_bias)
         }
         .Ball => {
@@ -430,26 +531,21 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
             let arm = k.ra.plus(k.d)
             j.solve_line(def, s, mut m, Line { p: x, la: arm.crossed(x), lb: k.rb.crossed(x) }, x.dotted(k.d), def.limits, h, inv_h, use_bias)
             j.angular = solve_turn(mut m, s, k, j.angular, s.soft, use_bias)
-            // Across the axis, both directions together.
-            let y = rotate(k.qa, vec(0.0, 1.0, 0.0))
-            let z = rotate(k.qa, vec(0.0, 0.0, 1.0))
-            let ey = Line { p: y, la: arm.crossed(y), lb: k.rb.crossed(y) }
-            let ez = Line { p: z, la: arm.crossed(z), lb: k.rb.crossed(z) }
-            let sum = s.ma.mass + s.mb.mass
-            let ia = s.ma.inertia
-            let ib = s.mb.inertia
-            let k11 = sum + ey.la.dotted(ia.apply(ey.la)) + ey.lb.dotted(ib.apply(ey.lb))
-            let k12 = ey.la.dotted(ia.apply(ez.la)) + ey.lb.dotted(ib.apply(ez.lb))
-            let k22 = sum + ez.la.dotted(ia.apply(ez.la)) + ez.lb.dotted(ib.apply(ez.lb))
-            let bias = if use_bias { s.soft.bias } else { 0.0 }
-            let (py, pz) = solve2(k11, k12, k22, ey.speed(m) + bias * y.dotted(k.d), ez.speed(m) + bias * z.dotted(k.d))
-            let mass = if use_bias { s.soft.mass } else { 1.0 }
-            let rest = if use_bias { s.soft.impulse } else { 0.0 }
-            let dy = -mass * py - rest * j.linear.y
-            let dz = -mass * pz - rest * j.linear.z
-            j.linear = vec(0.0, j.linear.y + dy, j.linear.z + dz)
-            m.along_line(s, ey, dy)
-            m.along_line(s, ez, dz)
+            j.hold_across(s, mut m, k, use_bias)
+        }
+        .Wheel => {
+            let g = Steering.of(k)
+            if def.motor is .Some(motor) {
+                let e = Line { p: math.Vec3.ZERO, la: g.axle, lb: g.axle }
+                let new = physics.within(j.motor + e.mass(s) * (motor.speed - e.speed(m)), -h * motor.max, h * motor.max)
+                m.along_line(s, e, new - j.motor)
+                j.motor = new
+            }
+            let x = rotate(k.qa, vec(1.0, 0.0, 0.0))
+            let arm = k.ra.plus(k.d)
+            j.solve_line(def, s, mut m, Line { p: x, la: arm.crossed(x), lb: k.rb.crossed(x) }, x.dotted(k.d), def.limits, h, inv_h, use_bias)
+            if def.steer is .Some(t) { j.steer(t, s, mut m, g, h, inv_h, use_bias) } else { j.hold_axis(s, mut m, k, use_bias) }
+            j.hold_across(s, mut m, k, use_bias)
         }
         .Weld => {
             let is_soft = s.has_spring
@@ -507,6 +603,7 @@ fn World.joint_step(w: World, e: u32, h: f32, inv_h: f32) -> JointStep {
         fb: Pose { p: rotate(w.bodies[nb].pose.q, d.at_b.p.minus(w.bodies[nb].local)), q: w.bodies[nb].pose.q.turning(d.at_b.q) },
         apart: w.bodies[nb].center.minus(w.bodies[na].center), ease: ease, turn_mass: ease.inverse(),
         soft: physics.Soft.new(physics.least(d.hertz, 0.25 * inv_h), d.damping, h), spring: spring,
+        steer: if d.steer is .Some(t) { physics.Soft.new(t.hertz, t.damping, h) } else { physics.Soft {} },
     }
     JointStep { joint: e, a: w.state_index(na), b: w.state_index(nb), load: w.joints[e].load, arms: fix.arms(State {}, State {}), fix: fix }
 }
@@ -595,6 +692,12 @@ fn check_joint(d: JointDef) fails { physics.Refused } {
     if d.limits is .Some(l) {
         if !physics.is_within(l.low, physics.HUGE) || !physics.is_within(l.high, physics.HUGE) || l.low > l.high { fail .BadNumber }
     }
+    if d.steer is .Some(t) {
+        if !physics.is_within(t.angle, physics.HUGE) || !is_damping(t.hertz) || !is_damping(t.damping) || !(t.max >= 0.0) || !(t.max < 1.0e15) { fail .BadNumber }
+        if t.limits is .Some(l) {
+            if !physics.is_within(l.low, 3.1415927) || !physics.is_within(l.high, 3.1415927) || l.low > l.high { fail .BadNumber }
+        }
+    }
     if d.cone is .Some(c) {
         if !(c >= 0.0) || !(c <= 3.1415927) { fail .BadNumber }
     }
@@ -673,9 +776,10 @@ fn World.is_joined(w: World, a: u32, b: u32) -> bool {
 @derive(Copy)
 pub struct JointView {
     pub def: JointDef
-    /// The angle of a hinge, the twist of a ball, the place of a slider or the distance.
+    /// The angle of a hinge, the twist of a ball, the place of a slider, the suspension of a wheel or
+    /// the distance.
     pub place: f32
-    /// How far the z axes lean apart, in radians.
+    /// How far the z axes lean apart, in radians; for a wheel how far it is steered, with its sign.
     pub swing: f32
     /// What the joint does to B, in newtons and newton metres, during the last step.
     pub force: math.Vec3
@@ -695,10 +799,12 @@ pub fn World.joint(w: World, id: physics.JointId) -> Option<JointView> {
     let v = unrotate(qa, d)
     let (place, error) = match j.def.kind {
         .Distance => (norm(d), if j.def.limits is .None && j.def.spring is .None && j.def.motor is .None { (norm(d) - j.def.length).abs() } else { 0.0 })
-        .Slider => (v.x, (v.y * v.y + v.z * v.z).sqrt())
+        .Slider | .Wheel => (v.x, (v.y * v.y + v.z * v.z).sqrt())
         _ => (twist_of(rel), norm(d))
     }
-    .Some(JointView { def: j.def, place: place, swing: swing_of(rel), force: j.force, torque: j.torque, error: error })
+    let axle = rotate(rel, vec(0.0, 0.0, 1.0))
+    let swing = if j.def.kind is .Wheel { physics.atan2(-axle.y, axle.z) } else { swing_of(rel) }
+    .Some(JointView { def: j.def, place: place, swing: swing, force: j.force, torque: j.torque, error: error })
 }
 
 /// Replaces limits, motor and spring of a joint and wakes its bodies. False when stale or refused.
@@ -715,8 +821,31 @@ pub fn World.set_joint(mut w: World, id: physics.JointId, limits: Option<Limits>
     if motor is .None { w.joints[i].load.motor = 0.0 }
     if spring is .None {
         w.joints[i].load.spring = 0.0
+        if !(w.joints[i].def.kind is .Wheel) { w.joints[i].load.pull = math.Vec3.ZERO }
+    }
+    w.wake_slot(w.net.joints[i].a)
+    w.wake_slot(w.net.joints[i].b)
+    true
+}
+
+/// Steers a `Wheel`, or with `.None` keeps its axle straight. Wakes its bodies. False when stale,
+/// refused or not a wheel.
+pub fn World.set_steer(mut w: World, id: physics.JointId, steer: Option<Steer>) -> bool {
+    if !id.is_live(w.joint_slots) { return false }
+    let i = id.index()
+    let d = JointDef { steer: steer, ..w.joints[i].def }
+    if !(d.kind is .Wheel) || (try check_joint(d)).is_err() { return false }
+    let had_one = !(w.joints[i].def.steer is .None)
+    w.joints[i].def = d
+    if steer is .Some(t) {
+        if t.limits is .None {
+            w.joints[i].load.pull.y = 0.0
+            w.joints[i].load.pull.z = 0.0
+        }
+    } else {
         w.joints[i].load.pull = math.Vec3.ZERO
     }
+    if had_one == (steer is .None) { w.joints[i].load.angular = math.Vec3.ZERO }
     w.wake_slot(w.net.joints[i].a)
     w.wake_slot(w.net.joints[i].b)
     true

@@ -8,6 +8,9 @@ pub layer Pool: physics3.Hands needs { std.tasks.Tasks } {
     fn searches(w: physics3.World, crew: physics3.Crew, job: physics3.Job, mut items: [physics.Search]) {
         std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics.Search]| { w.do_searches(crew, job, i, mut c) })
     }
+    fn grounds(w: physics3.World, crew: physics3.Crew, job: physics3.Job, mut items: [physics3.Ground]) {
+        std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics3.Ground]| { w.do_grounds(crew, job, i, mut c) })
+    }
     fn contacts(w: physics3.World, crew: physics3.Crew, job: physics3.Job, mut items: [physics3.Contact]) {
         std.tasks.par_for_chunks_mut(mut items, job.size, |i: u64, mut c: [physics3.Contact]| { w.do_contacts(crew, job, i, mut c) })
     }

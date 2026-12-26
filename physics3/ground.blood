@@ -1,0 +1,461 @@
+/// Contacts with surfaces of triangles. Each triangle is tested alone, but knows how the surface goes
+/// on beyond its edges: it never pushes in a direction in which a neighbour is nearer, so that
+/// bodies slide over seams. Points that push the same way become one patch.
+/// Patches, the reduction to four points and the small rest distance follow Box3D by Erin Catto
+/// (MIT); see THIRD_PARTY.md. The rule for the neighbours is this package's own.
+namespace physics3
+
+/// The most patches between two shapes: the floor, two walls and one more.
+const PATCHES: u64 = 4
+/// Patches are gathered from more, of which the deepest stay.
+const HEAPS: u64 = 8
+/// Points of one heap before it is reduced to four.
+const HEAP_ROOM: u64 = 32
+/// The cosine of the angle within which directions count as the same.
+const SAME_WAY: f32 = 0.996
+
+/// The contact of a mesh with another shape. Each patch in use has a contact of its own, which the
+/// solver treats like any other.
+@derive(Copy)
+pub struct Ground {
+    /// The contacts of the patches, made when first needed, the first one at once.
+    contact: [u32; 4] = [0xFFFF_FFFF; 4]
+    patch: [Touch; 4] = [Touch {}; 4]
+    /// How many of the contacts touch, and how many did before this step's changes.
+    touching: u32 = 0
+    before: u32 = 0
+    /// The step of those changes, and the step in which the patches were worked out.
+    noted: u32 = 0
+    fresh: u32 = 0
+    /// Where the other shape's body was from the mesh's body then.
+    at: Pose = Pose {}
+    is_known: bool = false
+}
+
+/// Points that push the same way.
+@derive(Copy)
+struct Heap {
+    normal: math.Vec3 = math.Vec3.ZERO
+    /// The normal of the triangles.
+    face: math.Vec3 = math.Vec3.ZERO
+    n: u64 = 0
+    deepest: f32 = 0.0
+    points: [Cut; 32] = [Cut {}; 32]
+}
+
+/// Room for one pair, on the stack.
+struct Heaps {
+    list: [Heap; 8] = [Heap {}; 8]
+    n: u64 = 0
+}
+
+/// Works out the patches of contact pair `g`, unless the bodies have hardly moved against each
+/// other. Leaves everything else to [[World.renew]].
+fn World.survey(w: World, mut g: Ground, mut cuts: Cuts, mut heaps: Heaps) {
+    let e = g.contact[0]
+    let c = w.contacts[e]
+    if !physics.Bounds.overlaps<Aabb>(w.boxes[c.shape_a], w.boxes[c.shape_b]) { return }
+    let body = w.net.contacts[e].b
+    // The mesh stands still, but may have been moved by hand.
+    let at = w.bodies[w.net.contacts[e].a].pose.to(w.bodies[body].pose)
+    if g.is_known {
+        let t = between(g.at.q, at.q)
+        let turned = (t.x * t.x + t.y * t.y + t.z * t.z).sqrt()
+        let far = norm(at.p.minus(g.at.p)) + 2.0 * w.bodies[body].most * turned
+        // The sine of a quarter of ... 10 degrees, as for other contacts.
+        if turned < 0.0872 && far < (if g.touching > 0 { physics.RECYCLE } else { physics.SPECULATIVE }) { return }
+    }
+    g.is_known = true
+    g.at = at
+    g.fresh = w.count
+    let m = w.meshes[w.shapes[c.shape_a].at].mesh
+    let row = w.shapes[c.shape_b]
+    // Everything in the frame of the other shape's body.
+    let back = at.to(Pose {})
+    let turn = Turn.new(back.q)
+    heaps.n = 0
+    if row.form is .Hull {
+        let walk = m.crawl(hull_bounds(w.solids[row.at].hull, at).grow(physics.SPECULATIVE))
+        loop {
+            let i = walk.next(m)
+            if i == physics.NONE { break }
+            let f = m.facet(i, turn, back.p)
+            heaps.add(f, touch_facet_hull(f, w.solids[row.at].hull, mut cuts), false)
+        }
+    } else {
+        let r = w.rounds.items[row.at]
+        let walk = m.crawl(line_bounds(at.apply(r.a), at.apply(r.b), r.radius).grow(physics.SPECULATIVE))
+        let is_ball = row.form is .Sphere
+        loop {
+            let i = walk.next(m)
+            if i == physics.NONE { break }
+            let f = m.facet(i, turn, back.p)
+            heaps.add(f, if is_ball { touch_facet_sphere(f, r.a, r.radius) } else { touch_facet_capsule(f, r) }, is_ball)
+        }
+    }
+    heaps.settle(mut g, at)
+}
+
+/// Adds the points of one triangle to the heap they belong to.
+fn Heaps.add(mut s: Heaps, f: Facet, t: Touch, is_ball: bool) {
+    if t.n == 0 { return }
+    let deep = t.least_gap()
+    let to = s.n
+    for k in 0..s.n {
+        if s.list[k].normal.dotted(t.normal) > SAME_WAY && s.list[k].face.dotted(f.n) > SAME_WAY {
+            to = k
+            break
+        }
+    }
+    if to == s.n {
+        if s.n == HEAPS {
+            to = 0
+            for k in 1..HEAPS { if s.list[k].deepest > s.list[to].deepest { to = k } }
+            if s.list[to].deepest <= deep { return }
+        } else {
+            s.n += 1
+        }
+        s.list[to].normal = t.normal
+        s.list[to].face = f.n
+        s.list[to].n = 0
+        s.list[to].deepest = deep
+    }
+    s.list[to].put(t, is_ball)
+}
+
+fn Heap.put(mut h: Heap, t: Touch, is_ball: bool) {
+    h.deepest = physics.least(h.deepest, t.least_gap())
+    for i in 0..t.n {
+        let c = Cut { p: t.point[i], gap: t.gap[i], id: t.id[i] }
+        let is_new = true
+        for j in 0..h.n {
+            // A point on a seam belongs to both triangles, and a ball touches with one point only.
+            if is_ball || h.points[j].id == c.id || h.points[j].p.distance_sq(c.p) < 0.04 * physics.SLOP * physics.SLOP {
+                if c.gap < h.points[j].gap { h.points[j] = c }
+                is_new = false
+                break
+            }
+        }
+        if !is_new { continue }
+        if h.n == HEAP_ROOM {
+            let four = four_of(mut h.points[0..h.n], h.normal)
+            for j in 0..four.n { h.points[j] = Cut { p: four.point[j], gap: four.gap[j], id: four.id[j] } }
+            h.n = four.n.to_u64()
+        }
+        h.points[h.n] = c
+        h.n += 1
+    }
+}
+
+/// Gives the heaps to the patches: one that pushes as an old one did keeps its place.
+fn Heaps.settle(mut s: Heaps, mut g: Ground, at: Pose) {
+    // The four deepest, in the order in which they were found.
+    while s.n > PATCHES {
+        let worst: u64 = 0
+        for k in 1..s.n { if s.list[k].deepest >= s.list[worst].deepest { worst = k } }
+        for k in worst + 1..s.n { s.list[k - 1] = s.list[k] }
+        s.n -= 1
+    }
+    let new: [Touch; 4] = [Touch {}; 4]
+    let place: [u64; 4] = [PATCHES; 4]
+    let is_taken: [bool; 4] = [false; 4]
+    for k in 0..s.n {
+        let t = four_of(mut s.list[k].points[0..s.list[k].n], s.list[k].normal)
+        t.normal = rotate(at.q, t.normal)
+        for i in 0..t.n {
+            t.point[i] = at.apply(t.point[i])
+            // Shapes rest on the surface, not a little within.
+            t.gap[i] -= physics.SLOP
+        }
+        new[k] = t
+        let near: f32 = 0.98
+        for j in 0..PATCHES {
+            if is_taken[j] || g.patch[j].n == 0 { continue }
+            let d = g.patch[j].normal.dotted(t.normal)
+            if d > near {
+                near = d
+                place[k] = j
+            }
+        }
+        if place[k] < PATCHES { is_taken[place[k]] = true }
+    }
+    for k in 0..s.n {
+        if place[k] < PATCHES { continue }
+        for j in 0..PATCHES {
+            if is_taken[j] { continue }
+            is_taken[j] = true
+            place[k] = j
+            break
+        }
+    }
+    g.patch = [Touch {}; 4]
+    for k in 0..s.n { g.patch[place[k]] = new[k] }
+}
+
+/// The number of a point that a triangle has cut out: with that of the triangle.
+@inline(always)
+fn cut_id(id: u32, triangle: u32) -> u32 { id ^ (triangle + 1).wrapping_mul(0x9E37_79B1) }
+
+/// A triangle against a ball.
+fn touch_facet_sphere(f: Facet, center: math.Vec3, radius: f32) -> Touch {
+    let gap = f.gap(center)
+    if gap < 0.0 || gap > radius + physics.SPECULATIVE { return Touch {} }
+    let a = f.p[0].minus(center)
+    let b = f.p[1].minus(center)
+    let c = f.p[2].minus(center)
+    let (x, y, z) = triangle_shares(a, b, c)
+    let d = a.times(x).plus(b.times(y)).plus(c.times(z))
+    let dist = norm(d)
+    if dist > radius + physics.SPECULATIVE { return Touch {} }
+    let at: u32 = (if x > 0.0 { 1 } else { 0 }) | (if y > 0.0 { 2 } else { 0 }) | (if z > 0.0 { 4 } else { 0 })
+    let n = if at == 7 || dist < 1.0e-6 { f.n } else { d.times(-1.0 / dist) }
+    if !f.is_open_at(at, n) { return Touch {} }
+    one_touch(n, center.minus(n.times(0.5 * (dist + radius))), dist - radius, 1)
+}
+
+/// A triangle against a capsule.
+fn touch_facet_capsule(f: Facet, r: Round) -> Touch {
+    let limit = r.radius + physics.SPECULATIVE
+    let ga = f.gap(r.a)
+    let gb = f.gap(r.b)
+    if ga + gb < 0.0 || physics.least(ga, gb) > limit { return Touch {} }
+    let g = distance<Few, Few>(f.few(), Few.line(r.a, r.b), Pose {})
+    if g.distance > limit { return Touch {} }
+    if g.distance > 1.0e-5 {
+        if g.normal.dotted(f.n) > 0.998 {
+            let t = facet_line(f, r)
+            if t.n == 2 && t.least_gap() < g.distance - r.radius + 0.5 * physics.SLOP { return t }
+        }
+        if g.normal.dotted(f.n) < 0.0 { return Touch {} }
+        for k in 0..3u64 {
+            // Where the nearest point is on an edge.
+            if f.out[k].dotted(g.a.minus(f.p[k])) > -1.0e-4 && !f.is_open(k, g.normal) { return Touch {} }
+        }
+        return one_touch(g.normal, mix(g.a, along(g.b, -r.radius, g.normal), 0.5), g.distance - r.radius, 1)
+    }
+    // The line goes through the triangle. Out along its normal or across one of its edges.
+    let deep = physics.least(ga, gb)
+    let e = r.b.minus(r.a)
+    let edge = PATCHES
+    let best = -std.f32.MAX
+    let way = f.n
+    for k in 0..3u64 {
+        let d = unit(f.p[(k + 1) % 3].minus(f.p[k]).crossed(e))
+        if d.dotted(f.out[k]) < 0.0 { d = d.negated() }
+        let s = d.dotted(r.a.minus(f.p[k]))
+        if d != math.Vec3.ZERO && s > best {
+            best = s
+            edge = k
+            way = d
+        }
+    }
+    let t = facet_line(f, r)
+    if edge < 3 && best > 0.9 * deep + 0.5 * physics.SLOP && way.dotted(f.n) >= 0.0 && f.is_open(edge, way) {
+        if crossing(f.p[edge], f.p[(edge + 1) % 3].minus(f.p[edge]), r.a, e) is .Some(x) {
+            return one_touch(way, mix(x.a, along(x.b, -r.radius, way), 0.5), way.dotted(x.b.minus(x.a)) - r.radius, 2 + edge.to_u32())
+        }
+    }
+    if t.n > 0 { return t }
+    let v = if ga < gb { r.a } else { r.b }
+    if !f.is_over(mix(r.a, r.b, 0.5)) { return Touch {} }
+    one_touch(f.n, along(v, -0.5 * (deep + r.radius), f.n), deep - r.radius, 1)
+}
+
+/// The two ends of what of a capsule lies over a triangle.
+fn facet_line(f: Facet, r: Round) -> Touch {
+    let p = r.a
+    let q = r.b
+    let ids: [u32; 2] = [8, 9]
+    for k in 0..3u64 {
+        let dp = f.out[k].dotted(p.minus(f.p[k]))
+        let dq = f.out[k].dotted(q.minus(f.p[k]))
+        if dp > 0.0 && dq > 0.0 { return Touch {} }
+        if dp > 0.0 {
+            p = mix(p, q, dp / (dp - dq))
+            ids[0] = cut_id(16 + k.to_u32(), f.index)
+        } else if dq > 0.0 {
+            q = mix(p, q, dp / (dp - dq))
+            ids[1] = cut_id(24 + k.to_u32(), f.index)
+        }
+    }
+    if p.distance_sq(q) <= 1.0e-10 { return Touch {} }
+    let t = Touch { normal: f.n }
+    for i in 0..2u64 {
+        let v = if i == 0 { p } else { q }
+        let g = f.gap(v)
+        if g > r.radius + physics.SPECULATIVE { continue }
+        t.take(Cut { p: along(v, -0.5 * (g + r.radius), f.n), gap: g - r.radius, id: ids[i] })
+    }
+    t
+}
+
+/// A triangle against a hull.
+fn touch_facet_hull(f: Facet, h: Hull, mut cuts: Cuts) -> Touch {
+    if f.gap(h.center) < 0.0 { return Touch {} }
+    let low_corner = h.support(f.n.negated())
+    let gap = f.gap(h.points[low_corner])
+    if gap > physics.SPECULATIVE { return Touch {} }
+    // The face of the hull the triangle is furthest from.
+    let face: u64 = 0
+    let face_gap = -std.f32.MAX
+    for i in 0..h.planes.len() {
+        let p = h.planes[i]
+        let s = physics.least(p.gap(f.p[0]), physics.least(p.gap(f.p[1]), p.gap(f.p[2])))
+        if s > face_gap {
+            if s > physics.SPECULATIVE { return Touch {} }
+            face_gap = s
+            face = i
+        }
+    }
+    let e = facet_edges(f, h)
+    if e.gap > physics.SPECULATIVE { return Touch {} }
+    // The triangle's own normal is the best way out if it is nearly so.
+    let top = physics.most(face_gap, e.gap)
+    let is_flat = top <= gap + 0.5 * physics.SLOP || top <= 0.9 * gap + 0.5 * physics.SLOP
+    if is_flat {
+        let t = facet_face(f, h, low_corner, mut cuts)
+        if t.n > 0 { return t }
+    }
+    let edge_first = e.gap > 0.9 * face_gap + 0.5 * physics.SLOP && e.gap > face_gap
+    for turn in 0..2u64 {
+        if edge_first == (turn == 0) {
+            if e.edge == 3 || e.way.dotted(f.n) < -0.01 || !f.is_open(e.edge.to_u64(), e.way) { continue }
+            let a = h.edges[e.other].from
+            let b = h.edges[e.other ^ 1].from
+            let p = f.p[e.edge]
+            if crossing(p, f.p[(e.edge + 1) % 3].minus(p), h.points[a], h.points[b].minus(h.points[a])) is .Some(x) {
+                return one_touch(e.way, mix(x.a, x.b, 0.5), e.gap, cut_id(both(e.edge | OF_A, e.other), f.index))
+            }
+        } else {
+            let n = h.planes[face].n.negated()
+            // From behind the triangle nothing can hold.
+            if n.dotted(f.n) < -0.01 { continue }
+            if !f.is_open_at(nearest_corners(f, h.planes[face]), n) { continue }
+            let t = hull_face(f, h, face, mut cuts)
+            if t.n > 0 { return t }
+        }
+    }
+    // Some neighbour is nearer. Only what stands over this triangle is held by it.
+    if !is_flat && f.is_over(h.center) { return facet_face(f, h, low_corner, mut cuts) }
+    if is_flat && f.is_over(h.center) { return one_touch(f.n, along(h.points[low_corner], -0.5 * gap, f.n), gap, low_corner.to_u32()) }
+    Touch {}
+}
+
+/// The corners of the triangle that are deepest behind a plane, a bit for each.
+fn nearest_corners(f: Facet, p: Plane) -> u32 {
+    let g = [p.gap(f.p[0]), p.gap(f.p[1]), p.gap(f.p[2])]
+    let least = physics.least(g[0], physics.least(g[1], g[2]))
+    let at: u32 = 0
+    for k in 0..3u64 { if g[k] <= least + 0.1 * physics.SLOP { at = at | (1u32 << k.to_u32()) } }
+    at
+}
+
+/// The hull's face over the triangle.
+fn facet_face(f: Facet, h: Hull, corner: u64, mut cuts: Cuts) -> Touch {
+    let other = h.against(f.n, corner)
+    let plane = Plane { n: f.n, d: f.n.dotted(f.p[0]) }
+    cuts.now = 0
+    cuts.n[0] = 0
+    let e = h.faces[other]
+    loop {
+        let next = h.edges[e].next
+        let p = h.points[h.edges[next].from]
+        cuts.push(0, Cut { p: p, gap: plane.gap(p), id: h.edges[next].from.to_u32() })
+        e = next
+        if e == h.faces[other] { break }
+    }
+    for k in 0..3u64 {
+        cut(mut cuts, f.out[k], f.out[k].dotted(f.p[k]), k.to_u32() | OF_A, plane)
+        if cuts.len() < 3 { return Touch {} }
+    }
+    reduced(f, plane, f.n, mut cuts)
+}
+
+/// The triangle over a face of the hull, with the normal of that face.
+fn hull_face(f: Facet, h: Hull, face: u64, mut cuts: Cuts) -> Touch {
+    let plane = h.planes[face]
+    cuts.now = 0
+    cuts.n[0] = 0
+    for k in 0..3u32 { cuts.push(0, Cut { p: f.p[k], gap: plane.gap(f.p[k]), id: 0x100 | k }) }
+    let e = h.faces[face]
+    loop {
+        let next = h.edges[e].next
+        let c = h.points[h.edges[e].from]
+        let side = unit(h.points[h.edges[next].from].minus(c)).crossed(plane.n)
+        cut(mut cuts, side, side.dotted(c), e.to_u32() | OF_A, plane)
+        if cuts.len() < 2 { return Touch {} }
+        e = next
+        if e == h.faces[face] { break }
+    }
+    // These belong to the triangle even where nothing was cut.
+    let k = cuts.now
+    for i in 0..cuts.len() { cuts.list[k][i].id = cuts.list[k][i].id | OF_A }
+    reduced(f, plane, plane.n.negated(), mut cuts)
+}
+
+/// Puts the points halfway between both surfaces and keeps four.
+fn reduced(f: Facet, plane: Plane, normal: math.Vec3, mut cuts: Cuts) -> Touch {
+    let k = cuts.now
+    let n = cuts.len()
+    let nearest = std.f32.MAX
+    for i in 0..n {
+        let c = cuts.list[k][i]
+        nearest = physics.least(nearest, c.gap)
+        cuts.list[k][i].p = along(c.p, -0.5 * c.gap, plane.n)
+        // A corner of the hull stays the same point when it slides on to the next triangle.
+        if (c.id & (OF_A | (OF_A << 16))) != 0 { cuts.list[k][i].id = cut_id(c.id, f.index) }
+    }
+    if nearest > physics.SPECULATIVE { return Touch {} }
+    four_of(mut cuts.list[k][0..n], normal)
+}
+
+/// The edge of the triangle and that of the hull that are furthest apart.
+@derive(Copy)
+struct Crossed { gap: f32, edge: u32, other: u32, way: math.Vec3 }
+
+fn facet_edges(f: Facet, h: Hull) -> Crossed {
+    let best = Crossed { gap: -std.f32.MAX, edge: 3, other: 0, way: math.Vec3.ZERO }
+    let zero = physics.wide(0.0)
+    let nx = physics.wide(f.n.x)
+    let ny = physics.wide(f.n.y)
+    let nz = physics.wide(f.n.z)
+    for i in 0..3u64 {
+        let p = f.p[i]
+        let e = f.p[(i + 1) % 3].minus(p)
+        let o = f.out[i]
+        let ex = physics.wide(e.x)
+        let ey = physics.wide(e.y)
+        let ez = physics.wide(e.z)
+        for k in 0..h.edge_eights.len() {
+            let fx = physics.load(h.edge_eights[k].ex)
+            let fy = physics.load(h.edge_eights[k].ey)
+            let fz = physics.load(h.edge_eights[k].ez)
+            // The triangle is a solid without thickness: its face normals are both ways of `n`.
+            let c = physics.load(h.edge_eights[k].ux) * ex + physics.load(h.edge_eights[k].uy) * ey + physics.load(h.edge_eights[k].uz) * ez
+            let d = physics.load(h.edge_eights[k].vx) * ex + physics.load(h.edge_eights[k].vy) * ey + physics.load(h.edge_eights[k].vz) * ez
+            let u = fx * nx + fy * ny + fz * nz
+            let is_pair = ((c * d) < zero) & ((c * u) > zero)
+            if is_pair.bitmask() == 0 { continue }
+            let ax = ey * fz - ez * fy
+            let ay = ez * fx - ex * fz
+            let az = ex * fy - ey * fx
+            let aa = ax * ax + ay * ay + az * az
+            let ff = fx * fx + fy * fy + fz * fz
+            let is_good = is_pair & (aa > physics.wide(2.5e-5 * e.dotted(e)) * ff) & (aa > physics.wide(1.0e-30))
+            let side = ax * physics.wide(o.x) + ay * physics.wide(o.y) + az * physics.wide(o.z)
+            let s = ax * (physics.load(h.edge_eights[k].x) - physics.wide(p.x)) + ay * (physics.load(h.edge_eights[k].y) - physics.wide(p.y)) +
+                az * (physics.load(h.edge_eights[k].z) - physics.wide(p.z))
+            let gap = std.simd.f32x8.select(side < zero, zero - s, s) / aa.max(physics.wide(1.0e-30)).sqrt()
+            let valued = std.simd.f32x8.select(is_good, gap, physics.wide(-std.f32.MAX))
+            let most = valued.reduce_max()
+            if most > best.gap {
+                let j = (valued == physics.wide(most)).bitmask().trailing_zeros().to_u64()
+                let g = vec(h.edge_eights[k].ex[j], h.edge_eights[k].ey[j], h.edge_eights[k].ez[j])
+                let way = unit(e.crossed(g))
+                if way.dotted(o) < 0.0 { way = way.negated() }
+                best = Crossed { gap: most, edge: i.to_u32(), other: (2 * (k * 8 + j)).to_u32(), way: way }
+            }
+        }
+    }
+    best
+}

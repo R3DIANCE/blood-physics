@@ -362,6 +362,59 @@ test "joints hold, limit and drive" {
     if w.joint(carry) is .None { assert false }
 }
 
+test "a car stands on its springs and drives over a bump" {
+    let w = World.new(WorldDef {})
+    let g = put(mut w, .Static, 0.0, 0.0)
+    let _ = add(mut w, g, segment(vec(-20.0, 0.0), vec(60.0, 0.0)), ShapeDef {})
+    let _ = add(mut w, g, segment(vec(10.0, 0.0), vec(13.0, 0.5)), ShapeDef {})
+    let _ = add(mut w, g, segment(vec(13.0, 0.5), vec(16.0, 0.0)), ShapeDef {})
+    let car = put(mut w, .Dynamic, 0.0, 1.0)
+    let _ = add(mut w, car, box(1.5, 0.3), ShapeDef {})
+    let wheels: Vec<physics.BodyId> = []
+    let axles: Vec<physics.JointId> = []
+    for x in [-1.0f32, 1.0] {
+        let b = put(mut w, .Dynamic, x, 0.4)
+        let _ = add(mut w, b, circle(0.4), ShapeDef { surface: physics.Surface { friction: 1.5 } })
+        // The suspension is the x axis of the joint: here it points up.
+        let at = Pose { p: vec(x, 0.4), q: Rot.new(1.5707963) }
+        wheels.push(b)
+        axles.push(joined(mut w, JointDef { kind: .Wheel, limits: .Some(Limits { low: -0.2, high: 0.2 }), spring: .Some(Spring { hertz: 5.0, damping: 0.7 }), ..w.joint_at(car, b, at) }))
+    }
+    run(mut w, 200)
+    let up: f32 = 0.0
+    for j in axles {
+        if w.joint(j) is .Some(v) {
+            assert v.error < 0.002 && v.place > 0.0 && v.place < 0.1
+            // On the wheel the car's weight pushes down.
+            up -= v.force.y
+        }
+    }
+    assert near(up, 10.0 * 1.8, 0.2) && w.counts().awake_bodies == 0
+    for j in axles { assert w.set_joint(j, .Some(Limits { low: -0.2, high: 0.2 }), .Some(Motor { speed: -10.0, max: 20.0 }), .Some(Spring { hertz: 5.0, damping: 0.7 })) }
+    let highest: f32 = 0.0
+    for _ in 0..420u64 {
+        run(mut w, 1)
+        let v = view(w, car)
+        highest = physics.most(highest, v.pose.p.y)
+        for j in axles { if w.joint(j) is .Some(a) { assert a.error < 0.02 && a.place > -0.22 && a.place < 0.22 } }
+    }
+    // 10 rad/s on wheels of 0.4 m.
+    assert near(view(w, car).velocity.x, 4.0, 0.05) && view(w, car).pose.p.x > 22.0 && highest > 1.3
+}
+
+test "the motor of a wheel turns it by its torque and pushes back on the car" {
+    let w = World.new(WorldDef { gravity: math.Vec2.ZERO })
+    let car = put(mut w, .Dynamic, 0.0, 0.0)
+    let _ = add(mut w, car, box(1.0, 1.0), ShapeDef {})
+    let b = put(mut w, .Dynamic, 0.0, 0.0)
+    let _ = add(mut w, b, circle(0.5), ShapeDef {})
+    let j = joined(mut w, JointDef { kind: .Wheel, motor: .Some(Motor { speed: 1000.0, max: 2.0 }), ..w.joint_at(car, b, Pose {}) })
+    run(mut w, 60)
+    // Inertia pi / 2 * 0.5^4 for the wheel, 8 / 3 for the car.
+    assert near(view(w, b).spin, 2.0 / 0.0981748, 0.02) && near(view(w, car).spin, -2.0 / 2.6666667, 0.002)
+    if w.joint(j) is .Some(v) { assert near(v.torque.abs(), 2.0, 0.001) } else { assert false }
+}
+
 fn some_kind(k: u64) -> physics.Kind {
     match k {
         0 => .Static
@@ -375,6 +428,7 @@ fn some_joint(k: u64) -> JointKind {
         1 => .Distance
         2 => .Slider
         3 => .Weld
+        4 => .Wheel
         _ => .Motor
     }
 }
@@ -427,7 +481,7 @@ fn storm(seed: u64, steps: u64, checked: bool, workers: u64) -> (u64, str) needs
                     if bodies.len() > 1 && joints.len() < 60 {
                         let a = bodies[d.below(bodies.len())]
                         let b = bodies[d.below(bodies.len())]
-                        let kind = some_joint(d.below(5))
+                        let kind = some_joint(d.below(6))
                         let limits: Option<Limits> = if d.below(2) == 0 { .None } else { .Some(Limits { low: -0.5, high: 0.5 }) }
                         let spring: Option<Spring> = if d.below(2) == 0 { .None } else { .Some(Spring { hertz: d.in(0.0, 10.0) }) }
                         let motor: Option<Motor> = if d.below(2) == 0 { .None } else { .Some(Motor { speed: d.in(-5.0, 5.0), max: d.in(0.0, 50.0) }) }
@@ -492,7 +546,7 @@ test "the same calls give the same bits, on any number of threads" {
             assert x == a && y == c
         }
         // The same on every machine, in every build. Changes when the solver or the scene does.
-        assert a == 13344324196017957893
+        assert a == 7743316651549944075
     }
 }
 

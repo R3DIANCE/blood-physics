@@ -119,6 +119,7 @@ fn World.ray_at(w: World, row: ShapeRow, from: math.Vec3, to: math.Vec3, limit: 
         .Sphere => ray_sphere(w.rounds.items[row.at].a, w.rounds.items[row.at].radius, from, to, limit)
         .Capsule => ray_capsule(w.rounds.items[row.at], from, to, limit)
         .Hull => ray_hull(w.solids[row.at].hull, from, to, limit)
+        .Mesh => w.meshes[row.at].mesh.ray(from, to, limit)
     }
 }
 
@@ -217,12 +218,18 @@ fn Shape.few(s: Shape) -> (Few, f32) {
         .Sphere { center, radius } => (Few.point(center), radius)
         .Capsule { a, b, radius } => (Few.line(a, b), radius)
         .Box { half, at } => (Few.box(half, at), 0.0)
-        .Hull(_) => (Few.point(math.Vec3.ZERO), 0.0)
+        .Hull(_) | .Mesh(_) => (Few.point(math.Vec3.ZERO), 0.0)
     }
 }
 
 /// Whether a shape of the world overlaps `s` at `at` in its body's frame.
 fn World.overlaps_shape(w: World, row: ShapeRow, s: Shape, at: Pose) -> bool {
+    if row.form is .Mesh {
+        let area = w.shape_bounds(s, at)
+        if s is .Hull(id) { return w.meshes[row.at].mesh.meets<Hull>(w.solids[id.slot].hull, 0.0, at, area) }
+        let (few, radius) = s.few()
+        return w.meshes[row.at].mesh.meets<Few>(few, radius, at, area)
+    }
     if s is .Hull(id) {
         let (g, r) = w.gap_to<Hull>(row, w.solids[id.slot].hull, at)
         return g.distance <= r
@@ -232,7 +239,13 @@ fn World.overlaps_shape(w: World, row: ShapeRow, s: Shape, at: Pose) -> bool {
     g.distance <= r + radius
 }
 
-fn World.cast_against(w: World, row: ShapeRow, s: Shape, at: Pose, way: math.Vec3, limit: f32) -> Option<CastHit> {
+fn World.cast_against(w: World, row: ShapeRow, s: Shape, at: Pose, way: math.Vec3, limit: f32, skips: bool) -> Option<CastHit> {
+    if row.form is .Mesh {
+        let area = w.shape_bounds(s, at)
+        if s is .Hull(id) { return w.meshes[row.at].mesh.cast<Hull>(w.solids[id.slot].hull, 0.0, at, way, area, limit, skips) }
+        let (few, radius) = s.few()
+        return w.meshes[row.at].mesh.cast<Few>(few, radius, at, way, area, limit, skips)
+    }
     if s is .Hull(id) {
         if row.form is .Hull { return cast_cloud<Hull, Hull>(w.solids[row.at].hull, 0.0, w.solids[id.slot].hull, 0.0, at, way, limit) }
         let r = w.rounds.items[row.at]
@@ -266,6 +279,8 @@ fn World.can_ask(w: World, s: Shape, at: Pose) -> bool {
     if (try s.check()).is_err() || !is_pose(at) { return false }
     match s {
         .Hull(id) => w.has_hull(id)
+        // A surface has no inside to ask about.
+        .Mesh(_) => false
         _ => true
     }
 }
@@ -339,6 +354,7 @@ pub fn World.at_point(w: World, point: math.Vec3, lens: physics.Lens, mut out: V
 
 fn World.has_point(w: World, row: ShapeRow, v: math.Vec3) -> bool {
     if row.form is .Hull { return w.solids[row.at].hull.depth(v) <= 0.0 }
+    if row.form is .Mesh { return false }
     let r = w.rounds.items[row.at]
     nearest_on(r.a, r.b, v).distance_sq(v) <= r.radius * r.radius
 }
@@ -347,6 +363,12 @@ fn World.has_point(w: World, row: ShapeRow, v: math.Vec3) -> bool {
 /// It stops about 5 mm early. Something it overlaps at the start is a hit at 0 without a normal.
 pub fn World.shape_cast(w: World, shape: Shape, at: Pose, way: math.Vec3, lens: physics.Lens) -> Option<RayHit> {
     if !w.can_ask(shape, at) || !is_sane(way) { return .None }
+    w.cast_shape(shape, at, way, lens, false)
+}
+
+/// [[World.shape_cast]] for good numbers. If `skips`, what overlaps the shape at the start is as if it
+/// were not there.
+fn World.cast_shape(w: World, shape: Shape, at: Pose, way: math.Vec3, lens: physics.Lens, skips: bool) -> Option<RayHit> {
     let best: Option<RayHit> = .None
     let limit: f32 = 1.0
     let area = w.shape_bounds(shape, at).grow(physics.SLOP)
@@ -362,7 +384,11 @@ pub fn World.shape_cast(w: World, shape: Shape, at: Pose, way: math.Vec3, lens: 
                 if n.is_leaf() {
                     if w.is_seen(n.right, lens) {
                         let pose = w.bodies[w.shapes[n.right].body].pose
-                        if w.cast_against(w.shapes[n.right], shape, pose.to(at), unrotate(pose.q, way), limit) is .Some(h) {
+                        if w.cast_against(w.shapes[n.right], shape, pose.to(at), unrotate(pose.q, way), limit, skips) is .Some(h) {
+                            if skips && h.fraction == 0.0 && h.normal == math.Vec3.ZERO {
+                                i = walk.next()
+                                continue
+                            }
                             let id = physics.ShapeId.of(w.shape_slots, n.right)
                             let is_nearer = match best {
                                 .Some(b) => h.fraction < b.fraction || (h.fraction == b.fraction && id.index() < b.shape.index())
@@ -456,6 +482,18 @@ pub fn World.draw<P: Pen>(w: World, mut pen: P) {
                 let h = w.solids[row.at].hull.edges[2 * k].from
                 let o = w.solids[row.at].hull.edges[2 * k + 1].from
                 pen.line(pose.apply(w.solids[row.at].hull.points[h]), pose.apply(w.solids[row.at].hull.points[o]), ink)
+            }
+            continue
+        }
+        if row.form is .Mesh {
+            let n = w.meshes[row.at].mesh.triangle_count().to_u32()
+            for k in 0..n {
+                let c = w.meshes[row.at].mesh.corners(k)
+                for j in 0..3u64 {
+                    // An edge between two triangles once.
+                    let o = w.meshes[row.at].mesh.beyond(k, j)
+                    if o == physics.NONE || o > k { pen.line(pose.apply(c[j]), pose.apply(c[(j + 1) % 3]), ink) }
+                }
             }
             continue
         }

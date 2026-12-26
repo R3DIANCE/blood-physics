@@ -103,9 +103,9 @@ pub struct Counts {
     pub touching: u64
     pub joints: u64
     pub islands: u64
-    /// Contacts the graph had no colour left for. They are solved one by one.
+    /// Contacts, of which a shape on a mesh can have four, that the graph had no colour left for. They are solved one by one.
     pub overflow: u64
-    /// Contacts whose points were moved along rather than worked out again.
+    /// Contacts, likewise, whose points were moved along rather than worked out again.
     pub recycled: u64
     /// Height of the tree of moving shapes.
     pub tree_height: u64

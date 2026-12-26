@@ -1,0 +1,379 @@
+/// A character: an upright capsule that is not a body. It goes where its velocity takes it, slides
+/// along walls, climbs steps and slopes, and never tips over.
+/// Gathering the planes around the capsule and solving for the way between them follows Box2D by Erin
+/// Catto (MIT); see THIRD_PARTY.md. Steps, slopes and staying on the ground are this package's own.
+namespace physics2
+
+/// Where a capsule touches a shape.
+@derive(Copy, Eq)
+pub struct Push {
+    pub shape: physics.ShapeId
+    pub body: physics.BodyId
+    /// On the surface of the shape.
+    pub point: math.Vec2
+    /// The way out of the shape.
+    pub normal: math.Vec2
+    /// How far apart they are, negative inside.
+    pub gap: f32
+    /// How fast the shape moves at that point.
+    pub velocity: math.Vec2
+}
+
+/// Something the capsule cannot go through on this step.
+@derive(Copy)
+struct Wall { normal: math.Vec2, gap: f32, speed: f32, push: f32 = 0.0 }
+
+/// The distance a mover keeps from everything.
+const CLEAR: f32 = 0.002
+/// How often it looks for a new way in one step.
+const TRIES: u64 = 5
+
+/// A character. Set `velocity` as you like, then call [[Mover.go]] once per step, before or after
+/// `World.step`. Gravity is up to you: usually `velocity` falls while `ground` is `.None`.
+pub struct Mover {
+    /// Its lowest point: where the feet are.
+    pub at: math.Vec2
+    pub velocity: math.Vec2 = math.Vec2.ZERO
+    /// Which shapes it sees. Leave out the category of the character itself if it has a body too.
+    pub lens: physics.Lens = physics.Lens {}
+    /// The cosine of the steepest slope it can walk on; 0.7 is about 45 degrees.
+    pub slope: f32 = 0.7
+    /// The highest step it climbs.
+    pub step: f32 = 0.3
+    /// What it stands on after the last move, `.None` in the air.
+    pub ground: Option<Push> = .None
+    /// Everything it touches after the last move, for example to push bodies away with
+    /// `World.add_impulse_at`.
+    pub touches: Vec<Push> = []
+    priv radius: f32
+    priv height: f32
+    priv up: math.Vec2
+    priv walls: Vec<Wall> = []
+}
+
+/// A character with its feet at `at`, `height` tall and `2 * radius` wide. `up` points against
+/// gravity. Refuses a height of less than twice the radius and a little more.
+pub fn Mover.new(at: math.Vec2, radius: f32, height: f32, up: math.Vec2) -> Mover fails { physics.Refused } {
+    if !is_sane(at) || !is_sane(up) || !physics.is_within(radius, physics.HUGE) || !physics.is_within(height, physics.HUGE) { fail .BadNumber }
+    if !(radius >= 4.0 * physics.SLOP) || !(height >= 2.0 * radius + 2.0 * physics.SLOP) || norm(up) < 1.0e-6 { fail .BadShape }
+    Mover { at: at, radius: radius, height: height, up: unit(up) }
+}
+
+/// Changes the height, the feet staying where they are, for example to crouch. False, and no change,
+/// if there is no room or the height is refused.
+pub fn Mover.set_height(mut m: Mover, w: World, height: f32) -> bool {
+    if !physics.is_within(height, physics.HUGE) || !(height >= 2.0 * m.radius + 2.0 * physics.SLOP) { return false }
+    let old = m.height
+    m.height = height
+    if height <= old { return true }
+    w.touch_capsule(m.low_end(), m.high_end(), m.radius, m.lens, mut m.touches)
+    for p in m.touches {
+        // The ground may be touched, a ceiling not.
+        if p.gap < -physics.SLOP && p.normal.dotted(m.up) < 0.0 {
+            m.height = old
+            return false
+        }
+    }
+    true
+}
+
+pub fn Mover.height(m: Mover) -> f32 { m.height }
+pub fn Mover.radius(m: Mover) -> f32 { m.radius }
+/// The middle, for a camera or a picture.
+pub fn Mover.center(m: Mover) -> math.Vec2 { along(m.at, 0.5 * m.height, m.up) }
+
+@inline(always)
+fn Mover.low_end(m: Mover) -> math.Vec2 { along(m.at, m.radius, m.up) }
+@inline(always)
+fn Mover.high_end(m: Mover) -> math.Vec2 { along(m.at, m.height - m.radius, m.up) }
+
+/// Moves it by `velocity` for the time `dt`. What stands in the way takes away the part of the
+/// velocity that goes into it. Other bodies do not feel it. False, and nothing happens, when a number is
+/// not finite or `dt` not above zero.
+pub fn Mover.go(mut m: Mover, w: World, dt: f32) -> bool {
+    if !is_sane(m.at) || !is_sane(m.velocity) || !(dt > 0.0) || !(dt <= 1.0) || !physics.is_within(m.slope, 1.0) || !physics.is_within(m.step, physics.HUGE) { return false }
+    let rise = m.velocity
+    if m.ground is .Some(g) { rise = rise.minus(g.velocity) }
+    // It walks unless it is in the air or jumps off.
+    let walks = !(m.ground is .None) && rise.dotted(m.up) <= 0.05 * norm(rise) + 0.001
+    let start = m.at
+    let to = along(m.at, dt, m.velocity)
+    m.slide(w, to, walks)
+    if walks && m.step > 0.0 { m.climb(w, start, to) }
+    m.feel(w, walks)
+    if walks && (match m.ground {
+        .Some(g) => g.gap > physics.SLOP
+        .None => true
+    }) {
+        // Down a step or a slope without flying off.
+        let old = m.at
+        let down = m.up.times(-(m.step + physics.SLOP))
+        let far = w.cast_mover(m.low_end(), m.high_end(), m.radius, down, m.lens)
+        if far < 1.0 {
+            m.at = along(m.at, far, down)
+            m.feel(w, walks)
+            if m.ground is .None {
+                m.at = old
+                m.feel(w, walks)
+            }
+        }
+    }
+    if walks && m.ground is .None { m.stay_below(w, start, to, dt) }
+    m.slow(walks)
+    true
+}
+
+/// If it has walked onto a slope too steep to stand on, goes only along the foot of it instead.
+/// Otherwise it would slide back and walk up again for ever.
+fn Mover.stay_below(mut m: Mover, w: World, start: math.Vec2, to: math.Vec2, dt: f32) {
+    let way = to.minus(start)
+    let is_held = false
+    for p in m.touches {
+        let up = p.normal.dotted(m.up)
+        if up <= 0.01 || up >= m.slope || p.gap > 2.0 * physics.SLOP { continue }
+        let flat = unit(along(p.normal, -up, m.up))
+        let into = way.dotted(flat)
+        if into >= 0.0 { continue }
+        way = along(way, -into, flat)
+        is_held = true
+    }
+    if !is_held { return }
+    let old = m.at
+    m.at = start
+    m.slide(w, start.plus(way), true)
+    m.feel(w, true)
+    if m.ground is .None {
+        m.at = old
+        m.look(w, true)
+        let _ = m.find_way(to.minus(m.at))
+        m.feel(w, true)
+        return
+    }
+    m.velocity = way.times(1.0 / dt)
+}
+
+/// Finds what it touches and what of it is ground.
+fn Mover.feel(mut m: Mover, w: World, walks: bool) {
+    w.touch_capsule(m.low_end(), m.high_end(), m.radius, m.lens, mut m.touches)
+    m.ground = .None
+    let best: f32 = -1.0
+    for p in m.touches {
+        let up = p.normal.dotted(m.up)
+        // Whoever jumps up past something does not stand on it.
+        if !walks && m.velocity.minus(p.velocity).dotted(p.normal) > 0.05 * norm(m.velocity) + 0.001 { continue }
+        if up > best && p.gap <= 2.0 * physics.SLOP && m.can_stand(w, p) {
+            best = up
+            m.ground = .Some(p)
+        }
+    }
+}
+
+/// Whether it can stand there: on a surface that is not too steep, or on the edge of one.
+fn Mover.can_stand(m: Mover, w: World, p: Push) -> bool {
+    let up = p.normal.dotted(m.up)
+    if up >= m.slope { return true }
+    // On an edge the capsule's round end is pushed sideways, though a level surface begins there.
+    if up <= 0.01 || p.point.minus(m.at).dotted(m.up) > m.step { return false }
+    let inwards = unit(along(p.normal, -up, m.up))
+    let over = along(p.point, -physics.SPECULATIVE, inwards)
+    match w.ray_cast(along(over, physics.SPECULATIVE, m.up), along(over, -physics.SPECULATIVE, m.up), m.lens) {
+        .Some(h) => h.normal.dotted(m.up) >= m.slope
+        .None => false
+    }
+}
+
+/// Lists the planes that bound it at the present place.
+fn Mover.look(mut m: Mover, w: World, walks: bool) {
+    w.touch_capsule(m.low_end(), m.high_end(), m.radius, m.lens, mut m.touches)
+    m.walls.clear()
+    for p in m.touches {
+        let up = p.normal.dotted(m.up)
+        let is_steep = up < m.slope && !m.can_stand(w, p)
+        if walks && is_steep && up > 0.0 {
+            // Whoever walks is not to be lifted by a steep slope: it stands there like a wall.
+            let flat = along(p.normal, -up, m.up)
+            let size = norm(flat)
+            if size > 0.01 {
+                m.walls.push(Wall { normal: flat.times(1.0 / size), gap: p.gap / size, speed: p.velocity.dotted(flat) / size })
+                continue
+            }
+        }
+        m.walls.push(Wall { normal: p.normal, gap: p.gap, speed: p.velocity.dotted(p.normal) })
+    }
+}
+
+/// The way nearest to `way` that keeps clear of all planes.
+fn Mover.find_way(mut m: Mover, way: math.Vec2) -> math.Vec2 {
+    let d = way
+    for i in 0..m.walls.len() { m.walls[i].push = 0.0 }
+    for _ in 0..20u64 {
+        let sum: f32 = 0.0
+        for i in 0..m.walls.len() {
+            let a = m.walls[i]
+            let new = physics.most(a.push + CLEAR - a.gap - a.normal.dotted(d), 0.0)
+            d = along(d, new - a.push, a.normal)
+            sum += (new - a.push).abs()
+            m.walls[i].push = new
+        }
+        if sum < 0.1 * CLEAR { break }
+    }
+    d
+}
+
+/// Goes towards `to`, along whatever is in the way.
+fn Mover.slide(mut m: Mover, w: World, to: math.Vec2, walks: bool) {
+    for _ in 0..TRIES {
+        m.look(w, walks)
+        let way = m.find_way(to.minus(m.at))
+        if norm(way) < 0.05 * CLEAR { return }
+        m.at = along(m.at, w.cast_mover(m.low_end(), m.high_end(), m.radius, way, m.lens), way)
+    }
+    m.look(w, walks)
+    let _ = m.find_way(to.minus(m.at))
+}
+
+/// If something steep stopped it, tries again from one step higher.
+fn Mover.climb(mut m: Mover, w: World, start: math.Vec2, to: math.Vec2) {
+    let is_blocked = false
+    for a in m.walls { if a.push > 0.0 && a.normal.dotted(m.up) < m.slope && a.normal.dotted(m.up) > -0.01 { is_blocked = true } }
+    let wanted = to.minus(start)
+    let flat = along(wanted, -wanted.dotted(m.up), m.up)
+    let way = norm(flat)
+    if !is_blocked || way < 1.0e-5 { return }
+    let ahead = flat.times(1.0 / way)
+    let done = m.at.minus(start).dotted(ahead)
+    if done > 0.95 * way { return }
+    let old = m.at
+    let lift = m.up.times(m.step)
+    m.at = start
+    let h = w.cast_mover(m.low_end(), m.high_end(), m.radius, lift, m.lens)
+    m.at = along(start, h, lift)
+    // There may be a wall behind the step, along which it slides.
+    let high = m.at
+    m.look(w, true)
+    let there = m.find_way(flat)
+    m.at = along(high, w.cast_mover(m.low_end(), m.high_end(), m.radius, there, m.lens), there)
+    let down = m.up.times(-(h * m.step + physics.SLOP))
+    let far = w.cast_mover(m.low_end(), m.high_end(), m.radius, down, m.lens)
+    m.at = along(m.at, far, down)
+    m.feel(w, true)
+    // The edge must not be higher than a step above where it stood.
+    let is_low = match m.ground {
+        .Some(g) => g.point.minus(start).dotted(m.up) <= m.step + physics.SLOP
+        .None => false
+    }
+    if !is_low || far >= 1.0 || m.at.minus(start).dotted(ahead) < done + 0.02 * way {
+        m.at = old
+        m.look(w, true)
+        let _ = m.find_way(to.minus(m.at))
+        return
+    }
+    // Nothing stopped it after all.
+    m.walls.clear()
+}
+
+/// Takes from the velocity what goes into the walls that held it back.
+fn Mover.slow(mut m: Mover, walks: bool) {
+    // Each wall may turn it into another one.
+    for _ in 0..4u64 {
+        let is_done = true
+        for a in m.walls {
+            if a.push == 0.0 { continue }
+            let into = m.velocity.dotted(a.normal) - a.speed
+            if into >= 0.0 { continue }
+            m.velocity = along(m.velocity, -into, a.normal)
+            is_done = is_done && into > -1.0e-4
+        }
+        if is_done { break }
+    }
+    if walks { return }
+    if m.ground is .Some(g) {
+        // It has landed.
+        let into = m.velocity.dotted(g.normal) - g.velocity.dotted(g.normal)
+        if into < 0.0 { m.velocity = along(m.velocity, -into, g.normal) }
+    }
+}
+
+/// Finds the shapes within 2 cm of a capsule and the way out of each, in place of what was in `out`.
+pub fn World.touch_capsule(w: World, a: math.Vec2, b: math.Vec2, radius: f32, lens: physics.Lens, mut out: Vec<Push>) {
+    out.clear()
+    if !is_sane(a) || !is_sane(b) || !physics.is_within(radius, physics.HUGE) || !(radius >= 0.0) { return }
+    let area = Aabb { lo: low(a, b), hi: high(a, b) }.grow(radius + physics.SPECULATIVE)
+    for t in 0..3u64 {
+        let walk = physics.Walk.new(w.trees[t])
+        let i = walk.next()
+        while i != physics.NONE {
+            let n = w.trees[t].nodes[i]
+            if physics.Bounds.overlaps<Aabb>(n.bounds, area) {
+                if !n.is_leaf() { walk.open(n.left, n.right) } else if w.is_seen(n.right, lens) { w.touch_one(n.right, a, b, radius, mut out) }
+            }
+            i = walk.next()
+        }
+    }
+    // The order must not depend on the shape of the tree.
+    for i in 1..out.len() {
+        let p = out[i]
+        let k = i
+        while k > 0 && out[k - 1].shape.index() > p.shape.index() {
+            out[k] = out[k - 1]
+            k -= 1
+        }
+        out[k] = p
+    }
+}
+
+fn World.touch_one(w: World, i: u32, a: math.Vec2, b: math.Vec2, radius: f32, mut out: Vec<Push>) {
+    let row = w.shapes[i]
+    let pose = w.bodies[row.body].pose
+    let r = Round { a: pose.undo(a), b: pose.undo(b), radius: radius }
+    let line = line_polygon(r.a, r.b, radius)
+    let t = match row.form {
+        .Polygon => touch_polygons(w.polygons.items[row.at], line, Pose {})
+        .Link => {
+            let k = w.links.items[row.at]
+            let n = right_of(k.b.minus(k.a))
+            // Half way through from behind it is still free, so that it can jump up through a platform.
+            if n.dotted(r.a.minus(k.a)) < 0.0 || n.dotted(r.b.minus(k.a)) < 0.0 { return }
+            let t = touch_link_polygon(k.before, k.a, k.b, k.after, line, Pose {})
+            if t.n > 0 && physics.least(t.gap[0], t.gap[t.n - 1]) < -0.25 * radius { return }
+            t
+        }
+        .Circle => {
+            let s = w.rounds.items[row.at]
+            flipped(touch_round_circle(r, s.a, s.radius))
+        }
+        _ => touch_rounds(w.rounds.items[row.at], r)
+    }
+    if t.n > 0 { w.push_of(i, pose, t, mut out) }
+}
+
+fn flipped(t: Touch) -> Touch { Touch { normal: t.normal.negated(), ..t } }
+
+/// Adds the deepest point of a contact.
+fn World.push_of(w: World, i: u32, pose: Pose, t: Touch, mut out: Vec<Push>) {
+    let best: u64 = 0
+    for k in 1..t.n { if t.gap[k] < t.gap[best] { best = k.to_u64() } }
+    let body = w.shapes[i].body
+    let n = pose.q.apply(t.normal)
+    // The points lie halfway between the two surfaces.
+    let point = along(pose.apply(t.point[best]), -0.5 * t.gap[best], n)
+    out.push(Push {
+        shape: physics.ShapeId.of(w.shape_slots, i), body: physics.BodyId.of(w.body_slots, body), point: point, normal: n, gap: t.gap[best],
+        velocity: w.velocity_at(body, point),
+    })
+}
+
+fn World.velocity_at(w: World, body: u32, point: math.Vec2) -> math.Vec2 {
+    let b = w.bodies[body]
+    b.v.plus(spin(b.w, point.minus(b.center)))
+}
+
+/// How much of `way` a capsule can go until it touches something, 0 to 1. What it overlaps already
+/// does not count.
+fn World.cast_mover(w: World, a: math.Vec2, b: math.Vec2, radius: f32, way: math.Vec2, lens: physics.Lens) -> f32 {
+    // A cast stops this much early, so that this one stops in contact.
+    match w.cast_shape(Shape.Capsule { a: a, b: b, radius: radius - physics.SLOP }, Pose {}, way, lens, true) {
+        .Some(h) => h.fraction
+        .None => 1.0
+    }
+}

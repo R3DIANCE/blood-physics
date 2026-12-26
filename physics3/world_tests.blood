@@ -46,7 +46,14 @@ fn World.check(w: World) {
     let leaves: u64 = 0
     for t in 0..3u64 { leaves += w.trees[t].check() }
     assert leaves == w.shape_slots.live()
-    assert w.pairs.len() == w.contact_slots.live()
+    // Each patch on a mesh is a contact, but the pair is one.
+    let patches: u64 = 0
+    for e in 0..w.contacts.len() {
+        if !w.contact_slots.is_used(e.to_u32()) || w.contacts[e].patch == physics.NONE { continue }
+        patches += 1
+        assert w.grounds[w.contacts[e].patch >> 2].contact[w.contacts[e].patch & 3] == e
+    }
+    assert w.pairs.len() == w.contact_slots.live() - patches + w.ground_slots.live()
     for i in 0..w.bodies.len() {
         if !w.body_slots.is_used(i.to_u32()) { continue }
         let b = w.bodies[i]
@@ -63,7 +70,9 @@ fn World.check(w: World) {
     for e in 0..w.contacts.len() {
         if !w.contact_slots.is_used(e.to_u32()) { continue }
         let c = w.contacts[e]
-        assert w.pairs.find(physics.Pairs.key(c.shape_a, c.shape_b)) == e
+        // The pair knows the first contact it had.
+        assert w.pairs.has(physics.Pairs.key(c.shape_a, c.shape_b))
+        if c.patch == physics.NONE { assert w.pairs.find(physics.Pairs.key(c.shape_a, c.shape_b)) == e }
         assert w.net.contacts[e].a == w.shapes[c.shape_a].body && w.net.contacts[e].b == w.shapes[c.shape_b].body
     }
 }
@@ -511,6 +520,54 @@ test "equal boxes share their data and hulls live as long as they are used" {
     assert w.solid_slots.live() == 0 && w.boxes_by_size.len() == 0
 }
 
+test "a car stands on its springs, drives and steers" {
+    for on_mesh in 0..2u64 {
+        let w = World.new(WorldDef {})
+        if on_mesh == 0 { let _ = ground(mut w, ShapeDef {}) } else { let _ = laid(mut w, (try Mesh.from_heights(61, 61, 1.0, 1.0, flat_of(3721))).ok() ?? Mesh.nothing(), Pose { p: vec(-30.0, 0.0, -30.0) }, ShapeDef {}) }
+        let car = put(mut w, .Dynamic, 0.0, 1.0, 0.0)
+        let _ = add(mut w, car, box(1.5, 0.3, 0.6), ShapeDef {})
+        let axles: Vec<physics.JointId> = []
+        let springs: Option<Spring> = .Some(Spring { hertz: 5.0, damping: 0.7 })
+        let room: Option<Limits> = .Some(Limits { low: -0.2, high: 0.2 })
+        for i in 0..4u64 {
+            let (x, z) = (if i < 2 { -1.0f32 } else { 1.0 }, if i % 2 == 0 { -0.8f32 } else { 0.8 })
+            let b = put(mut w, .Dynamic, x, 0.4, z)
+            let _ = add(mut w, b, sphere(0.4), ShapeDef { surface: physics.Surface { friction: 1.5 } })
+            // The suspension is the x axis of the joint: here it points up. The axle, z, stays z.
+            let at = Pose { p: vec(x, 0.4, z), q: turn(vec(0.0, 0.0, 1.0), 1.5707963) }
+            axles.push(joined(mut w, JointDef { kind: .Wheel, limits: room, spring: springs, ..w.joint_at(car, b, at) }))
+        }
+        run(mut w, 240)
+        let up: f32 = 0.0
+        for j in axles {
+            if w.joint(j) is .Some(v) {
+                assert v.error < 0.002 && v.place > 0.0 && v.place < 0.1 && v.swing.abs() < 0.001
+                up -= v.force.y
+            }
+        }
+        assert near(up, 10.0 * 3.0 * 0.6 * 1.2, 0.3) && w.counts().awake_bodies == 0
+        // Straight on, then with the front wheels turned.
+        for i in 0..2u64 { assert w.set_joint(axles[i], room, .Some(Motor { speed: -10.0, max: 1.0 }), springs) }
+        run(mut w, 240)
+        let v = view(w, car)
+        assert near(v.velocity.x, 4.0, 0.05) && v.pose.p.z.abs() < 0.05 && v.spin.y.abs() < 0.02
+        // Rolling freely, so that the wheels can go at different speeds.
+        for i in 0..2u64 { assert w.set_joint(axles[i], room, .None, springs) }
+        for i in 2..4u64 { assert w.set_steer(axles[i], .Some(Steer { angle: 0.2, limits: .Some(Limits { low: -0.5, high: 0.5 }) })) }
+        run(mut w, 60)
+        for i in 0..4u64 { if w.joint(axles[i]) is .Some(a) { assert near(a.swing, if i < 2 { 0.0 } else { 0.2 }, 0.03) && a.error < 0.01 } }
+        // A car turns by its speed times the tangent of the steering angle over the distance of its axles.
+        let turned: f32 = 0.0
+        for _ in 0..60u64 {
+            run(mut w, 1)
+            let v = view(w, car)
+            turned += v.spin.y / (norm(v.velocity) * 0.2027 / 2.0) / 60.0
+        }
+        assert near(turned, 1.0, 0.03)
+        assert !w.set_steer(physics.JointId.NONE, .None) && w.set_steer(axles[2], .None) && !w.set_steer(axles[3], .Some(Steer { angle: 0.0 / 0.0 }))
+    }
+}
+
 fn some_kind(k: u64) -> physics.Kind {
     match k {
         0 => .Static
@@ -525,6 +582,7 @@ fn some_joint(k: u64) -> JointKind {
         2 => .Slider
         3 => .Weld
         4 => .Ball
+        5 => .Wheel
         _ => .Motor
     }
 }
@@ -536,7 +594,13 @@ fn storm(seed: u64, steps: u64, checked: bool, workers: u64) -> (u64, str) needs
     crew.least = 0
     let d = Dice { state: seed }
     let w = World.new(WorldDef {})
-    let _ = ground(mut w, ShapeDef {})
+    // Flat ground, a grid of hills, or hills and a wall of triangles.
+    if seed % 3 == 0 { let _ = ground(mut w, ShapeDef {}) } else {
+        let h = hills(mut d, 41, 41, 1.0)
+        let at = Pose { p: vec(-20.0, 0.0, -20.0) }
+        if seed % 3 == 1 { let _ = laid(mut w, (try Mesh.from_heights(41, 41, 1.0, 1.0, h)).ok() ?? Mesh.nothing(), at, ShapeDef {}) } else { let _ = laid(mut w, as_triangles(41, 41, 1.0, h), at, ShapeDef {}) }
+    }
+    let on_mesh = seed % 3 != 0
     let bodies: Vec<physics.BodyId> = []
     let shapes: Vec<physics.ShapeId> = []
     let joints: Vec<physics.JointId> = []
@@ -578,14 +642,15 @@ fn storm(seed: u64, steps: u64, checked: bool, workers: u64) -> (u64, str) needs
                     if bodies.len() > 1 && joints.len() < 60 {
                         let a = bodies[d.below(bodies.len())]
                         let b = bodies[d.below(bodies.len())]
-                        let kind = some_joint(d.below(6))
+                        let kind = some_joint(d.below(7))
                         let limits: Option<Limits> = if d.below(2) == 0 { .None } else { .Some(Limits { low: -0.5, high: 0.5 }) }
                         let spring: Option<Spring> = if d.below(2) == 0 { .None } else { .Some(Spring { hertz: d.in(0.0, 10.0) }) }
                         let motor: Option<Motor> = if d.below(2) == 0 { .None } else { .Some(Motor { speed: d.in(-5.0, 5.0), max: d.in(0.0, 50.0) }) }
                         let cone: Option<f32> = if d.below(2) == 0 { .None } else { .Some(d.in(0.0, 3.0)) }
+                        let steer: Option<Steer> = if d.below(2) == 0 { .None } else { .Some(Steer { angle: d.in(-1.0, 1.0), hertz: d.in(0.0, 10.0), max: d.in(0.0, 50.0), limits: limits }) }
                         let at = if w.body(a) is .Some(v) { v.pose } else { Pose {} }
                         let def = JointDef {
-                            kind: kind, limits: limits, spring: spring, motor: motor, cone: cone, collide: d.below(2) == 0, max_force: d.in(0.0, 20.0),
+                            kind: kind, limits: limits, spring: spring, motor: motor, cone: cone, steer: steer, collide: d.below(2) == 0, max_force: d.in(0.0, 20.0),
                             max_torque: d.in(0.0, 20.0), spin: d.spot(3.0), ..w.joint_at(a, b, at)
                         }
                         joints.push(joined(mut w, def))
@@ -617,7 +682,7 @@ fn storm(seed: u64, steps: u64, checked: bool, workers: u64) -> (u64, str) needs
     if checked {
         w.check()
         let c = w.counts()
-        assert c.bodies == 1 && c.shapes == 1 && c.contacts == 0 && c.joints == 0 && w.solid_slots.live() == 1
+        assert c.bodies == 1 && c.shapes == 1 && c.contacts == 0 && c.joints == 0 && w.solid_slots.live() == (if on_mesh { 0u64 } else { 1 }) && w.ground_slots.live() == 0
     }
     (print, "")
 }
@@ -648,7 +713,7 @@ test "the same calls give the same bits, on any number of threads" {
             assert x == a && y == c
         }
         // The same on every machine, in every build. Changes when the solver or the scene does.
-        assert a == 16771235730638300430
+        assert a == 17221118316557503 && c == 12193224416409024400
     }
 }
 

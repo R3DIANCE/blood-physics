@@ -5,9 +5,9 @@ Threads for [`physics2`](https://github.com/R3DIANCE/blood-physics/tree/main/phy
 that projects that step on one thread need not grant access to threads.
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path physics2
-blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path threads2 --caps=Scheduler
-blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path physics2
+blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path threads2 --caps=Scheduler
+blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path core --name physics
 blood pkg add math
 ```
 

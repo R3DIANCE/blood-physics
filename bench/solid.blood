@@ -12,6 +12,11 @@ fn hull_of(mut w: physics3.World, points: Vec<math.Vec3>) -> physics3.Shape {
     physics3.sphere(0.1)
 }
 
+fn laid(mut w: physics3.World, move m: Result<physics3.Mesh, physics.Refused>) -> physics3.Shape {
+    if m is .Ok(mesh) { return .Mesh((try w.add_mesh(mesh)).ok() ?? physics3.MeshId.NONE) }
+    physics3.sphere(0.1)
+}
+
 fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs { physics3.Hands } {
     let crew = physics3.Crew.new(threads)
     let t = Tape { words: move words, at: 0 }
@@ -32,7 +37,7 @@ fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs
             d.spin = t.v3()
             d.is_bullet = t.next() > 0.0
             bodies.push((try w.add_body(d)).ok() ?? physics.BodyId.NONE)
-        } else if op <= 4 {
+        } else if op <= 4 || op == 8 || op == 9 {
             let d = physics3.ShapeDef { touch_events: false }
             d.surface.friction = t.next()
             d.surface.restitution = t.next()
@@ -54,6 +59,28 @@ fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs
                     let p = t.v3()
                     physics3.box_at(half.x, half.y, half.z, physics3.Pose { p: p, q: t.quat() })
                 }
+                8 => {
+                    let n = t.next().to_u64()
+                    let m = t.next().to_u64()
+                    let points: Vec<math.Vec3> = []
+                    for _ in 0..n { points.push(t.v3()) }
+                    let list: Vec<[u32; 3]> = []
+                    for _ in 0..m {
+                        let i = t.next().to_u32()
+                        let j = t.next().to_u32()
+                        list.push([i, j, t.next().to_u32()])
+                    }
+                    laid(mut w, try physics3.Mesh.new(points, list))
+                }
+                9 => {
+                    let cols = t.next().to_u64()
+                    let rows = t.next().to_u64()
+                    let x = t.next()
+                    let z = t.next()
+                    let heights: Vec<f32> = []
+                    for _ in 0..cols * rows { heights.push(t.next()) }
+                    laid(mut w, try physics3.Mesh.from_heights(cols, rows, x, z, heights))
+                }
                 _ => {
                     let n = t.next().to_u64()
                     let points: Vec<math.Vec3> = []
@@ -65,7 +92,7 @@ fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs
         } else if op == 6 {
             let kind = t.next()
             let d = physics3.JointDef {
-                kind: if kind == 0.0 { .Hinge } else if kind == 1.0 { .Distance } else if kind == 2.0 { .Slider } else if kind == 3.0 { .Weld } else { .Ball }
+                kind: if kind == 0.0 { .Hinge } else if kind == 1.0 { .Distance } else if kind == 2.0 { .Slider } else if kind == 3.0 { .Weld } else if kind == 4.0 { .Ball } else { .Wheel }
                 a: bodies[t.next().to_u64()], b: bodies[t.next().to_u64()],
             }
             d.at_a.p = t.v3()
@@ -86,6 +113,7 @@ fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs
             let has_cone = t.next() > 0.0
             let cone = t.next()
             if has_cone { d.cone = .Some(cone) }
+            if kind == 5.0 && t.next() > 0.0 { d.steer = .Some(physics3.Steer { angle: t.next(), hertz: t.next(), damping: t.next(), max: t.next() }) }
             let _ = (try w.add_joint(d)).ok()
         } else {
             let a = t.v3()

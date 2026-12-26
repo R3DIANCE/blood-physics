@@ -146,7 +146,7 @@ struct BodyRow {
 }
 
 @derive(Copy, Eq)
-enum Form { Sphere, Capsule, Hull }
+enum Form { Sphere, Capsule, Hull, Mesh }
 
 /// A hull with the number of its users: shapes, and one for the handle of [[World.add_hull]].
 struct Solid {
@@ -158,6 +158,13 @@ struct Solid {
     half: math.Vec3
     at: Pose
     key: u64
+}
+
+/// A mesh with the number of its users, like a [[Solid]].
+struct Land {
+    mesh: Mesh
+    users: u32
+    is_kept: bool
 }
 
 const SENSOR: u32 = 1
@@ -178,7 +185,7 @@ struct ShapeRow {
     next: u32 = 0xFFFF_FFFF
     /// The leaf in the tree of the body's kind.
     leaf: u32 = 0xFFFF_FFFF
-    /// The place among the rounds or the solids.
+    /// The place among the rounds, the solids or the meshes.
     at: u32 = 0
     /// The place among the sensors.
     sensor: u32 = 0xFFFF_FFFF
@@ -219,6 +226,8 @@ pub struct Contact {
     friction_impulse: math.Vec3 = math.Vec3.ZERO
     rolling_impulse: math.Vec3 = math.Vec3.ZERO
     axis: Axis = Axis {}
+    /// For a mesh: the number of its [[Ground]] times 4 and of the patch.
+    patch: u32 = 0xFFFF_FFFF
     qa: math.Quat = math.Quat.IDENTITY
     qb: math.Quat = math.Quat.IDENTITY
     /// Where B was from A.
@@ -248,6 +257,13 @@ pub struct World {
     priv solids: Vec<Solid>
     priv solid_slots: physics.Slots
     priv boxes_by_size: physics.Pairs
+    priv meshes: Vec<Land>
+    priv mesh_slots: physics.Slots
+    /// What bodies have to do with meshes.
+    priv grounds: Vec<Ground>
+    priv ground_slots: physics.Slots
+    /// The grounds whose contacts changed in this step.
+    priv shifted: Vec<u32>
     /// Static, kinematic and dynamic shapes.
     priv trees: [physics.Tree<Aabb>; 3]
     priv duos: Vec<physics.Duo>
@@ -282,6 +298,7 @@ pub fn World.new(def: WorldDef) -> World {
         events: Events { begins: [], ends: [], hits: [], sensor_begins: [], sensor_ends: [], fell_asleep: [] }
         net: physics.Net.new(), body_slots: physics.Slots.new(), bodies: [], body_rows: [], shape_slots: physics.Slots.new(),
         shapes: [], boxes: [], rounds: physics.Pool.new(), solids: [], solid_slots: physics.Slots.new(), boxes_by_size: physics.Pairs.new(),
+        meshes: [], mesh_slots: physics.Slots.new(), grounds: [], ground_slots: physics.Slots.new(), shifted: [],
         trees: [physics.Tree.new(), physics.Tree.new(), physics.Tree.new()], duos: [], keys: [], spare_keys: [], contact_slots: physics.Slots.new(),
         contacts: [], pairs: physics.Pairs.new(), joint_slots: physics.Slots.new(), joints: [], joint_steps: [], sensors: [],
         late_ends: [], late_sensor_ends: [], states: [], drives: [], split: physics.NONE, blocks: [], found: [], gone: [], changed: [], fast: [], seen: [],
@@ -350,6 +367,7 @@ pub fn World.add_shape(mut w: World, body: physics.BodyId, shape: Shape, def: Sh
     if !is_damping(def.density) || !is_sane(def.belt) { fail .BadNumber }
     if w.shape_slots.live() >= physics.MAX_SLOTS { fail .Full }
     let form = shape.form()
+    if form is .Mesh && (def.is_sensor || !(w.net.nodes[body.index()].kind is .Static)) { fail .NotStatic }
     // The hull first: it may be refused, and then nothing has happened.
     let at = match shape {
         .Sphere { center, radius } => w.rounds.put(Round { a: center, b: center, radius: radius })
@@ -358,6 +376,11 @@ pub fn World.add_shape(mut w: World, body: physics.BodyId, shape: Shape, def: Sh
         .Hull(h) => {
             if !w.has_hull(h) { fail .Stale }
             w.solids[h.slot].users += 1
+            h.slot
+        }
+        .Mesh(h) => {
+            if !w.has_mesh(h) { fail .Stale }
+            w.meshes[h.slot].users += 1
             h.slot
         }
     }
@@ -405,6 +428,35 @@ pub fn World.remove_hull(mut w: World, id: HullId) -> bool {
     w.solids[id.slot].is_kept = false
     w.give_solid(id.slot)
     true
+}
+
+/// Keeps a surface in the world, for any number of shapes: `Shape.Mesh(id)`. Refuses only when the
+/// world is full.
+pub fn World.add_mesh(mut w: World, move mesh: Mesh) -> MeshId fails { physics.Refused } {
+    if w.mesh_slots.live() >= physics.MAX_SLOTS { fail .Full }
+    let i = w.mesh_slots.take()
+    let l = Land { mesh: move mesh, users: 1, is_kept: true }
+    if i == w.meshes.len() { w.meshes.push(move l) } else { w.meshes[i] = move l }
+    MeshId { slot: i, gen: w.mesh_slots.gens[i] }
+}
+
+@inline(always)
+fn World.has_mesh(w: World, h: MeshId) -> bool { h.slot < w.meshes.len() && w.mesh_slots.gens[h.slot] == h.gen && w.meshes[h.slot].is_kept }
+
+/// Gives a mesh up. Shapes that use it keep it; new ones cannot. False when stale.
+pub fn World.remove_mesh(mut w: World, id: MeshId) -> bool {
+    if !w.has_mesh(id) { return false }
+    w.meshes[id.slot].is_kept = false
+    w.give_mesh(id.slot)
+    true
+}
+
+/// One user less; the last one frees the mesh.
+fn World.give_mesh(mut w: World, i: u32) {
+    w.meshes[i].users -= 1
+    if w.meshes[i].users > 0 { return }
+    w.meshes[i] = Land { mesh: Mesh.nothing(), users: 0, is_kept: false }
+    w.mesh_slots.give(i)
 }
 
 fn World.keep_solid(mut w: World, move s: Solid) -> u32 {
@@ -476,6 +528,7 @@ fn World.drop_shape(mut w: World, i: u32) {
     w.trees[tree_of(w.net.nodes[row.body].kind)].remove(row.leaf)
     match row.form {
         .Hull => w.give_solid(row.at)
+        .Mesh => w.give_mesh(row.at)
         _ => w.rounds.give(row.at)
     }
     if w.body_rows[row.body].first == i {
@@ -496,12 +549,23 @@ fn World.drop_contact(mut w: World, e: u32, is_late: bool) {
     let a = w.net.contacts[e].a
     let b = w.net.contacts[e].b
     let did_touch = w.net.contacts[e].binds
-    if did_touch && (c.flags & TOUCH_EVENTS) != 0 {
+    let is_over = did_touch
+    let is_last = true
+    if c.patch != physics.NONE {
+        // Shapes on a mesh cease to touch with the last of their patches.
+        let g = c.patch >> 2
+        if did_touch { w.grounds[g].touching -= 1 }
+        is_over = did_touch && w.grounds[g].touching == 0
+        w.grounds[g].contact[c.patch & 3] = physics.NONE
+        for o in w.grounds[g].contact { if o != physics.NONE { is_last = false } }
+        if is_last { w.ground_slots.give(g) }
+    }
+    if is_over && (c.flags & TOUCH_EVENTS) != 0 {
         let pair = w.shape_pair(c)
         if is_late { w.late_ends.push(pair) } else { w.events.ends.push(pair) }
     }
     w.net.remove_contact(e)
-    w.pairs.remove(physics.Pairs.key(c.shape_a, c.shape_b))
+    if is_last { w.pairs.remove(physics.Pairs.key(c.shape_a, c.shape_b)) }
     w.contact_slots.give(e)
     if did_touch {
         w.wake_slot(a)
@@ -547,6 +611,7 @@ fn World.shape_at(w: World, i: u32) -> Shape {
             if w.solids[row.at].half != math.Vec3.ZERO { return .Box { half: w.solids[row.at].half, at: w.solids[row.at].at } }
             .Hull(HullId { slot: row.at, gen: w.solid_slots.gens[row.at] })
         }
+        .Mesh => .Mesh(MeshId { slot: row.at, gen: w.mesh_slots.gens[row.at] })
     }
 }
 
@@ -555,12 +620,18 @@ fn Shape.form(s: Shape) -> Form {
         .Sphere { .. } => .Sphere
         .Capsule { .. } => .Capsule
         .Box { .. } | .Hull(_) => .Hull
+        .Mesh(_) => .Mesh
     }
 }
 
 /// Middle, least and most reach of a shape, from `from` or its own middle.
 fn World.extent_of(w: World, form: Form, at: u32, from: Option<math.Vec3>) -> Extent {
-    if form is .Hull {
+    if form is .Mesh {
+        let b = w.meshes[at].mesh.bounds
+        let c = mix(b.lo, b.hi, 0.5)
+        let half = norm(b.hi.minus(c))
+        Extent { center: c, least: 0.0, most: half + norm(c.minus(from ?? c)) }
+    } else if form is .Hull {
         w.solids[at].hull.extent(match from {
             .Some(v) => v
             .None => w.solids[at].hull.center
@@ -576,6 +647,7 @@ fn World.mass_of(w: World, s: ShapeRow) -> Mass {
         .Sphere => sphere_mass(w.rounds.items[s.at].a, w.rounds.items[s.at].radius, s.density)
         .Capsule => capsule_mass(w.rounds.items[s.at].a, w.rounds.items[s.at].b, w.rounds.items[s.at].radius, s.density)
         .Hull => w.solids[s.at].hull.mass(s.density)
+        .Mesh => Mass {}
     }
 }
 
@@ -730,7 +802,9 @@ fn World.forget_contacts(mut w: World, i: u32, remove: bool) {
         let e = (at - 1) >> 1
         at = w.net.contacts[e].next[(at - 1) & 1]
         if w.contacts[e].shape_a == i || w.contacts[e].shape_b == i {
-            if remove { w.drop_contact(e, true) } else { w.contacts[e].flags = w.contacts[e].flags & ~HAS_CACHE }
+            if remove { w.drop_contact(e, true); continue }
+            w.contacts[e].flags = w.contacts[e].flags & ~HAS_CACHE
+            if w.contacts[e].patch != physics.NONE { w.grounds[w.contacts[e].patch >> 2].is_known = false }
         }
     }
 }
@@ -857,11 +931,17 @@ pub fn World.set_mass(mut w: World, id: physics.BodyId, m: Mass) -> bool {
     true
 }
 
-/// Makes a body static, kinematic or dynamic. Its contacts are looked for again.
+/// Makes a body static, kinematic or dynamic. Its contacts are looked for again. False when stale,
+/// and for a body with a mesh, which must stay static.
 pub fn World.set_kind(mut w: World, id: physics.BodyId, kind: physics.Kind) -> bool {
     if !id.is_live(w.body_slots) { return false }
     let i = id.index()
     if w.net.nodes[i].kind == kind { return true }
+    let own = w.body_rows[i].first
+    while own != physics.NONE {
+        if w.shapes[own].form is .Mesh { return false }
+        own = w.shapes[own].next
+    }
     w.wake_touching(i)
     while w.net.nodes[i].contacts != 0 { w.drop_contact((w.net.nodes[i].contacts - 1) >> 1, true) }
     // Joints are taken off the net and put back, since islands depend on the kind.
@@ -896,9 +976,12 @@ pub fn World.set_kind(mut w: World, id: physics.BodyId, kind: physics.Kind) -> b
 
 /// What the world holds and what the last step did.
 pub fn World.counts(w: World) -> physics.Counts {
+    let touching = w.net.touching
+    // On a mesh each patch counts as a contact there, but the pair is one.
+    for g in 0..w.grounds.len() { if w.ground_slots.is_used(g.to_u32()) && w.grounds[g].touching > 1 { touching -= w.grounds[g].touching.to_u64() - 1 } }
     physics.Counts {
-        bodies: w.body_slots.live(), awake_bodies: w.net.awake.len(), shapes: w.shape_slots.live(), contacts: w.contact_slots.live(),
-        touching: w.net.touching, joints: w.joint_slots.live(), islands: w.net.island_count(),
+        bodies: w.body_slots.live(), awake_bodies: w.net.awake.len(), shapes: w.shape_slots.live(), contacts: w.pairs.len(),
+        touching: touching, joints: w.joint_slots.live(), islands: w.net.island_count(),
         overflow: w.net.colors[physics.OVERFLOW].len(), recycled: w.recycled, tree_height: w.trees[2].height(),
     }
 }
@@ -911,6 +994,8 @@ pub fn World.bytes(w: World) -> u64 {
     sum += w.bodies.cap() * std.mem.size_of<Body>() + w.body_rows.cap() * std.mem.size_of<BodyRow>()
     sum += w.shapes.cap() * std.mem.size_of<ShapeRow>() + w.boxes.cap() * std.mem.size_of<Aabb>()
     sum += w.rounds.bytes() + w.boxes_by_size.bytes()
+    for l in w.meshes { sum += l.mesh.bytes() + std.mem.size_of<Land>() - std.mem.size_of<Mesh>() }
+    sum += w.grounds.cap() * std.mem.size_of<Ground>() + w.shifted.cap() * 4 + (w.ground_slots.gens.cap() + w.ground_slots.free.cap() + w.mesh_slots.gens.cap() + w.mesh_slots.free.cap()) * 4
     for s in w.solids { sum += s.hull.bytes() + std.mem.size_of<Solid>() - std.mem.size_of<Hull>() }
     sum += w.contacts.cap() * std.mem.size_of<Contact>() + w.joints.cap() * std.mem.size_of<Joint>()
     sum += w.joint_steps.cap() * std.mem.size_of<JointStep>() + w.states.cap() * 32 + w.drives.cap() * std.mem.size_of<Drive>()

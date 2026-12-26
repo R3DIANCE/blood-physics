@@ -17,12 +17,12 @@ that he neither made nor endorses.
 
 | 2D | 3D |
 |---|---|
-| `blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path physics3` |
+| `blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path physics3` |
 
 and beside either of them
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path core --name physics
 blood pkg add math
 ```
 
@@ -61,7 +61,7 @@ More programs, all of them run by CI: [2D](physics2/README.md), [3D](physics3/RE
 who adds it grants the capability for it (`threads3` for 3D):
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path threads2 --caps=Scheduler
+blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path threads2 --caps=Scheduler
 ```
 
 ```blood
@@ -91,28 +91,30 @@ it fewer threads than the PC has cores if other work runs beside it.
 
 | | physics2 | physics3 |
 |---|---|---|
-| Shapes | circle, capsule, convex polygon of up to 8 corners with or without rounding, segment, chain | sphere, capsule, box, convex hull of up to 64 corners |
+| Shapes | circle, capsule, convex polygon of up to 8 corners with or without rounding, segment, chain | sphere, capsule, box, convex hull of up to 64 corners, triangle mesh, height field |
 | Several shapes on a body | yes | yes |
 | Bodies | static, kinematic, dynamic; damping, gravity scale, fixed rotation, own mass | the same |
 | Surfaces | friction, restitution, rolling resistance, conveyor belts | the same |
-| Joints | distance, hinge, slider, weld, motor | distance, hinge, ball, slider, weld, motor |
+| Joints | distance, hinge, slider, weld, motor, wheel | distance, hinge, ball, slider, weld, motor, wheel with steering |
 | In joints | limits, motors, springs, softness, force and torque | the same, and a cone limit for the ball |
 | Fast bodies | stop at static shapes; bullets stop at everything but other bullets | the same |
 | Events | contact begin and end, hard hits, sensor begin and end, fell asleep | the same |
 | Questions | ray cast (first or all), shape cast, overlap with a shape, a box or a point, contacts of a body with their impulses | the same |
+| Characters | `Mover`: walks, slides along walls, climbs steps and slopes, rides on platforms | the same |
 | Filters | category and mask bits, groups; joined bodies do not collide unless asked to | the same |
 | Sleep | by island | by island |
 | Threads | up to 64, any number gives the same bits | the same |
 | Debug drawing | you give a `Pen` that draws lines and circles | the same |
 
-**Not there yet:** triangle meshes, height fields, wheel joint, character mover, recording and
-replay, snapshots. In 3D the ground is therefore made of boxes and hulls. Sensors do not catch bodies
-that pass through them within one step.
+**Not there yet:** recording and replay, snapshots, joints that break by themselves. Meshes and height
+fields belong to static bodies, have one surface for all their triangles and no holes. Sensors do not
+catch bodies that pass through them within one step.
 
 ## Good to know
 
 - **Units** are metres, kilograms, seconds and radians. Bodies between 10 cm and 10 m behave best.
-  Shapes at rest may overlap by up to 5 mm; that is what keeps stacks quiet.
+  Shapes at rest may overlap by up to 5 mm; that is what keeps stacks quiet. On a mesh they rest up
+  to 5 mm above it.
 - **Step with a fixed time**, such as 1/60 s. The package reads no clock.
 - **Handles** hold a generation. One that is out of date is harmless: questions return `.None`,
   changes return `false`, and it never reaches the next owner of the slot.
@@ -137,13 +139,15 @@ i7-14700KF:
 
 | | physics2 | Box2D 3.2.0 | physics3 | Box3D 0.1.0 |
 |---|---|---|---|---|
-| one pyramid: 5,050 boxes in 2D, 4,095 in 3D | 1.9 ms | 1.4 ms | 3.3 ms | 6.9 ms |
-| the same on 8 threads | 0.73 ms | 0.40 ms | 1.0 ms | 1.5 ms |
-| 5,000 shapes rain into a bin | 1.6 ms | 1.1 ms | 6.9 ms | 11.5 ms |
-| the same on 8 threads | 0.88 ms | 0.47 ms | 1.9 ms | 2.5 ms |
-| 10,000 bodies in a net of joints | 4.7 ms | 3.6 ms | 8.3 ms | 10.1 ms |
-| the same on 8 threads | 1.4 ms | 0.82 ms | 1.7 ms | 2.1 ms |
-| one ray through 10,000 shapes | 0.5 µs | 0.6 µs | 1.4 µs | 1.6 µs |
+| one pyramid: 5,050 boxes in 2D, 4,095 in 3D | 1.8 ms | 1.5 ms | 3.4 ms | 7.4 ms |
+| the same on 8 threads | 0.77 ms | 0.42 ms | 1.0 ms | 1.7 ms |
+| 5,000 shapes rain into a bin | 1.6 ms | 1.2 ms | 7.3 ms | 13.0 ms |
+| the same on 8 threads | 0.86 ms | 0.52 ms | 2.0 ms | 2.8 ms |
+| 5,000 shapes on hills of 80,000 triangles | | | 8.0 ms | 15.7 ms |
+| the same on 8 threads | | | 2.8 ms | 2.9 ms |
+| 10,000 bodies in a net of joints | 5.1 ms | 4.0 ms | 9.0 ms | 10.5 ms |
+| the same on 8 threads | 1.5 ms | 0.91 ms | 2.0 ms | 2.2 ms |
+| one ray through 10,000 shapes | 0.5 µs | 0.6 µs | 1.4 µs | 1.7 µs |
 
 So the 3D package is faster than Box3D, mainly because it solves eight contacts at a time with AVX2
 where Box3D solves four with SSE2, and the 2D package is slower than Box2D. Both originals gain more
@@ -152,7 +156,7 @@ from threads. A body with a box takes about 0.6 KB in 2D and 0.7 KB in 3D, a tou
 
 ## Tests
 
-- **Against Box2D and Box3D**, in CI: 44 small scenes, each body at each step.
+- **Against Box2D and Box3D**, in CI: 61 small scenes, each body at each step.
 - **Against slow and simple code:** distances, contact points, hulls, masses, ray casts, overlaps.
 - **Against physics:** free fall, friction angle, pendulum, momentum, energy, bounce height, the
   weight under a tower.

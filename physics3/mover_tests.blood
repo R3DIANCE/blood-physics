@@ -1,0 +1,178 @@
+namespace physics3
+
+const UP: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+fn walker(x: f32, y: f32, z: f32) -> Mover {
+    match try Mover.new(vec(x, y, z), 0.3, 1.8, UP) {
+        .Ok(m) => move m
+        .Err(_) => Mover { at: math.Vec3.ZERO, radius: 0.0, height: 0.0, up: UP }
+    }
+}
+
+/// A static box between two corners.
+fn block(mut w: World, lo: math.Vec3, hi: math.Vec3) {
+    let b = put(mut w, .Static, 0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y), 0.5 * (lo.z + hi.z))
+    let _ = add(mut w, b, box(0.5 * (hi.x - lo.x), 0.5 * (hi.y - lo.y), 0.5 * (hi.z - lo.z)), ShapeDef {})
+}
+
+/// Walks with a wanted velocity and falls when in the air. Returns the most that it was inside of
+/// something.
+fn Mover.stroll(mut m: Mover, w: World, wanted: math.Vec3, steps: u64) -> f32 {
+    let deepest: f32 = 0.0
+    for _ in 0..steps {
+        if m.ground is .Some(g) { m.velocity = wanted.add(g.velocity) } else { m.velocity.y -= 10.0 * TICK }
+        assert m.go(w, TICK)
+        for p in m.touches { deepest = physics.most(deepest, -p.gap) }
+    }
+    deepest
+}
+
+test "a mover falls, lands, walks and is stopped by walls" {
+    for kind in 0..2u64 {
+        let w = World.new(WorldDef {})
+        if kind == 0 { block(mut w, vec(-20.0, -1.0, -20.0), vec(20.0, 0.0, 20.0)) } else { let _ = laid(mut w, (try Mesh.from_heights(41, 41, 1.0, 1.0, flat_of(1681))).ok() ?? Mesh.nothing(), Pose { p: vec(-20.0, 0.0, -20.0) }, ShapeDef {}) }
+        block(mut w, vec(5.0, 0.0, -20.0), vec(6.0, 5.0, 20.0))
+        block(mut w, vec(-20.0, 0.0, 8.0), vec(20.0, 5.0, 9.0))
+        let m = walker(0.0, 2.0, 0.0)
+        assert m.stroll(w, math.Vec3.ZERO, 30) < 0.001 && m.ground is .None && m.velocity.y < -4.0
+        assert m.stroll(w, math.Vec3.ZERO, 30) < 0.001 && !(m.ground is .None) && near(m.at.y, 0.0, 0.006) && m.velocity.y.abs() < 0.01
+        // A second at 3 m/s.
+        assert m.stroll(w, vec(3.0, 0.0, 0.0), 60) < 0.001 && near(m.at.x, 3.0, 0.001) && near(m.velocity.x, 3.0, 1.0e-3) && near(m.at.y, 0.0, 0.006)
+        // Into a wall at an angle, along which it slides.
+        assert m.stroll(w, vec(3.0, 0.0, 3.0), 60) < 0.001 && near(m.at.x, 4.7, 0.006) && near(m.at.z, 3.0, 0.02)
+        assert near(m.velocity.x, 0.0, 0.001) && near(m.velocity.z, 3.0, 0.001)
+        // Into the corner, where it must stand still.
+        assert m.stroll(w, vec(3.0, 0.0, 3.0), 120) < 0.001
+        let at = m.at
+        assert near(at.z, 7.7, 0.006) && norm(m.velocity) < 0.01
+        assert m.stroll(w, vec(3.0, 0.0, 3.0), 30) < 0.001 && norm(m.at.sub(at)) < 0.001
+        // A jump.
+        m.velocity = vec(0.0, 5.0, 0.0)
+        assert m.go(w, TICK) && m.ground is .None && m.at.y > 0.05
+        assert m.stroll(w, math.Vec3.ZERO, 20) < 0.001 && m.at.y > 0.8 && m.stroll(w, math.Vec3.ZERO, 60) < 0.001 && near(m.at.y, 0.0, 0.006)
+    }
+}
+
+test "a mover climbs stairs and slopes up to its limits" {
+    let w = World.new(WorldDef {})
+    block(mut w, vec(-20.0, -1.0, -20.0), vec(20.0, 0.0, 20.0))
+    // Stairs up and down, and a step that is too high.
+    for i in 1..11u64 {
+        let k = i.to_f32()
+        block(mut w, vec(0.7 + 0.3 * k, 0.0, -2.0), vec(8.0 - 0.3 * k, 0.17 * k, 2.0))
+    }
+    block(mut w, vec(9.0, 0.0, -2.0), vec(10.0, 0.4, 2.0))
+    let m = walker(0.0, 0.0, 0.0)
+    let highest: f32 = 0.0
+    let flying: u64 = 0
+    assert m.stroll(w, math.Vec3.ZERO, 2) < 0.001
+    for _ in 0..200u64 {
+        assert m.stroll(w, vec(3.0, 0.0, 0.0), 1) < 0.006
+        highest = physics.most(highest, m.at.y)
+        if m.ground is .None { flying += 1 }
+    }
+    assert near(highest, 1.7, 0.01) && flying == 0
+    assert near(m.at.x, 8.7, 0.01) && near(m.at.y, 0.0, 0.006)
+    m.step = 0.45
+    assert m.stroll(w, vec(3.0, 0.0, 0.0), 10) < 0.006 && near(m.at.y, 0.4, 0.03)
+
+    for tilt in [0.3f32, 0.6, 0.9, 1.2] {
+        let v = World.new(WorldDef {})
+        block(mut v, vec(-20.0, -1.0, -20.0), vec(20.0, 0.0, 20.0))
+        let b = (try v.add_body(BodyDef { kind: .Static, pose: Pose { q: turn(vec(0.0, 0.0, 1.0), tilt) } })).ok() ?? physics.BodyId.NONE
+        let _ = add(mut v, b, box_at(10.0, 0.5, 10.0, Pose { p: vec(10.0, -0.5, 0.0) }), ShapeDef {})
+        let n = walker(-1.0, 0.0, 0.0)
+        assert n.stroll(v, math.Vec3.ZERO, 2) < 0.001 && n.stroll(v, vec(3.0, 0.0, 0.0), 90) < 0.001
+        let (c, _) = physics.cos_sin(tilt)
+        if c > 0.7 {
+            assert n.at.y > 0.7 && !(n.ground is .None)
+            // Down again without losing the ground.
+            for _ in 0..30u64 { assert n.stroll(v, vec(-3.0, 0.0, 0.0), 1) < 0.001 && !(n.ground is .None) }
+        } else {
+            assert n.at.y < 0.01 && n.at.x < 0.0
+            // Dropped onto it, it slides off.
+            let o = walker(2.0, 8.0, 0.0)
+            assert o.stroll(v, math.Vec3.ZERO, 200) < 0.001 && o.at.x < 0.1 && near(o.at.y, 0.0, 0.006)
+        }
+    }
+}
+
+test "a mover stops where a slope becomes too steep, and walks along the foot of it" {
+    let w = World.new(WorldDef {})
+    let h: Vec<f32> = []
+    for _ in 0..41u64 { for c in 0..41u64 { h.push(0.03 * (c * c).to_f32()) } }
+    let _ = laid(mut w, (try Mesh.from_heights(41, 41, 1.0, 1.0, h)).ok() ?? Mesh.nothing(), Pose { p: vec(0.0, 0.0, -20.0) }, ShapeDef {})
+    let m = walker(2.0, 0.2, 0.0)
+    assert m.stroll(w, math.Vec3.ZERO, 30) < 0.001 && !(m.ground is .None)
+    for i in 0..700u64 {
+        assert m.stroll(w, vec(4.0, 0.0, 0.0), 1) < 0.001 && !(m.ground is .None)
+        // From 17 on it is steeper than 45 degrees.
+        assert m.at.x < 16.9 && (i < 600 || (m.at.x > 16.7 && norm(m.velocity) < 0.1))
+    }
+    for _ in 0..240u64 { assert m.stroll(w, vec(4.0, 0.0, 2.0), 1) < 0.001 && !(m.ground is .None) }
+    assert m.at.x > 16.7 && m.at.x < 16.9 && near(m.at.z, 8.0, 0.1)
+    for _ in 0..60u64 { assert m.stroll(w, vec(-4.0, 0.0, 0.0), 1) < 0.001 && !(m.ground is .None) }
+    assert m.at.x < 14.5
+}
+
+test "a mover rides, is pushed, crouches and does not pass through a floor" {
+    let w = World.new(WorldDef {})
+    let lift = (try w.add_body(BodyDef { kind: .Kinematic, pose: Pose { p: vec(0.0, -0.1, 0.0) }, velocity: vec(1.0, 1.0, 0.0) })).ok() ?? physics.BodyId.NONE
+    let _ = add(mut w, lift, box(3.0, 0.1, 3.0), ShapeDef {})
+    let m = walker(0.0, 0.01, 0.0)
+    for _ in 0..120u64 {
+        assert w.step(TICK)
+        assert m.stroll(w, math.Vec3.ZERO, 1) < 0.02
+    }
+    assert near(m.at.x, 2.0, 0.05) && near(m.at.y, 2.0, 0.03) && !(m.ground is .None)
+
+    let v = World.new(WorldDef {})
+    block(mut v, vec(-5.0, -0.02, -5.0), vec(5.0, 0.0, 5.0))
+    block(mut v, vec(1.0, 1.2, -5.0), vec(5.0, 1.4, 5.0))
+    let f = walker(0.0, 30.0, 0.0)
+    f.velocity = vec(0.0, -300.0, 0.0)
+    for _ in 0..10u64 { assert f.go(v, TICK) }
+    assert near(f.at.y, 0.0, 0.006) && f.velocity.y.abs() < 0.01
+    // Too tall for the tunnel, then not, and no room to stand up in it.
+    assert f.stroll(v, vec(3.0, 0.0, 0.0), 60) < 0.001 && f.at.x < 1.0
+    assert f.set_height(v, 1.0) && f.stroll(v, vec(3.0, 0.0, 0.0), 60) < 0.001 && f.at.x > 3.0
+    assert !f.set_height(v, 1.8) && f.height() == 1.0 && !f.set_height(v, 0.1)
+    assert f.stroll(v, vec(-3.0, 0.0, 0.0), 80) < 0.001 && f.set_height(v, 1.8)
+
+    let nan = 0.0f32 / 0.0
+    assert (try Mover.new(vec(nan, 0.0, 0.0), 0.3, 1.8, UP)).is_err() && (try Mover.new(math.Vec3.ZERO, 0.3, 0.5, UP)).is_err()
+    assert (try Mover.new(math.Vec3.ZERO, 0.3, 1.8, math.Vec3.ZERO)).is_err() && !f.go(v, 0.0) && !f.go(v, nan)
+    f.velocity.x = nan
+    assert !f.go(v, TICK)
+}
+
+test "a mover wanders through anything without getting stuck inside" (seed: u64) {
+    let d = Dice { state: seed + 60 }
+    let w = World.new(WorldDef {})
+    block(mut w, vec(-30.0, -1.0, -30.0), vec(30.0, 0.0, 30.0))
+    if seed % 2 == 0 { let _ = laid(mut w, (try Mesh.from_heights(41, 41, 1.0, 1.0, hills(mut d, 41, 41, 1.5))).ok() ?? Mesh.nothing(), Pose { p: vec(-20.0, 0.0, -20.0) }, ShapeDef {}) }
+    let gem = (try w.add_hull(some_hull(mut d, 1.0))).ok() ?? HullId.NONE
+    for _ in 0..120u64 {
+        let b = (try w.add_body(BodyDef { kind: .Static, pose: Pose { p: vec(d.in(-12.0, 12.0), d.in(0.0, 3.0), d.in(-12.0, 12.0)), q: d.quat() } })).ok() ?? physics.BodyId.NONE
+        let _ = add(mut w, b, some_shape(mut d, gem), ShapeDef {})
+    }
+    let m = walker(0.0, 12.0, 0.0)
+    let moved: f32 = 0.0
+    let want = math.Vec3.ZERO
+    for k in 0..900u64 {
+        if k % 45 == 0 { want = vec(d.in(-5.0, 5.0), 0.0, d.in(-5.0, 5.0)) }
+        if k % 97 == 0 && !(m.ground is .None) {
+            m.velocity = vec(want.x, 5.0, want.z)
+            assert m.go(w, TICK)
+        }
+        let old = m.at
+        // A crevice narrower than the capsule can hold it a little inside.
+        let deep = m.stroll(w, want, 1)
+        assert deep < 0.03
+        assert is_sane(m.at) && m.at.y > -0.02
+        // Never further than it wanted, a step up or down aside.
+        assert norm(m.at.sub(old)) < 0.6 + 0.02
+        moved += norm(m.at.sub(old))
+    }
+    assert moved > 10.0
+}

@@ -3,24 +3,25 @@
 Against Box2D v3.2.0 and Box3D v0.1.0, from which these packages took their methods. The same scene
 files, the same 60 steps a second with 4 substeps, the same number of threads.
 
-**In short:** on one thread `physics3` needs 0.49 to 0.86 of the time of Box3D. The main reason in the
-scenes with contacts is the width of the vectors: these packages are built for AVX2 with fused
-multiply-add and solve eight contacts at a time, while Box3D 0.1.0 uses SSE2 and solves four. With 8 threads the lead shrinks to
-0.70 to 0.83, because Box3D gains more from threads. `physics2` needs 1.3 to 1.5 times as long as
-Box2D, which has an AVX2 solver as well, on one thread and 1.6 to 2.1 times as long on eight; only its
-ray casts are faster, at 0.89 of the time.
+**In short:** on one thread `physics3` needs 0.49 to 0.85 of the time of Box3D. The main reason in
+the scenes with contacts is the width of the vectors: these packages are built for AVX2 with fused
+multiply-add and solve eight contacts at a time, while Box3D 0.1.0 uses SSE2 and solves four. With 8
+threads the lead shrinks to 0.65 to 0.81, and on terrain it is gone (0.92 and 0.99), because Box3D
+gains more from threads. `physics2` needs 1.2 to 1.5 times as long as Box2D, which has an AVX2 solver
+as well, on one thread and 1.3 to 2.2 times as long on eight; only its ray casts are faster, at 0.88
+of the time.
 
 ## 2D
 
 | scene | physics2, µs per step | Box2D, µs per step | ratio | p99 | Box2D p99 |
 |---|---|---|---|---|---|
-| large_pyramid | 1,865 (1,857 to 2,064) | 1,365 (1,323 to 1,447) | 1.40 | 2,532 | 2,049 |
-| many_pyramids | 8,567 (7,975 to 11,310) | 5,582 (5,342 to 7,626) | 1.49 | 12,990 | 7,790 |
-| joint_grid | 4,691 (4,431 to 5,622) | 3,634 (3,507 to 3,703) | 1.30 | 7,151 | 5,699 |
-| tumbler | 1,184 (1,138 to 1,528) | 859 (812 to 890) | 1.36 | 1,746 | 1,312 |
-| mix | 1,593 (1,510 to 2,265) | 1,117 (1,024 to 2,125) | 1.39 | 2,918 | 1,990 |
-| sleep | 104 (100 to 107) | 79.8 (76.3 to 81.2) | 1.31 | 1,661 | 1,157 |
-| rays (ns per ray) | 544 (517 to 569) | 623 (582 to 738) | 0.89 |  |  |
+| large_pyramid | 1,832 (1,709 to 1,961) | 1,474 (1,349 to 1,577) | 1.27 | 2,715 | 1,936 |
+| many_pyramids | 10,355 (8,403 to 16,605) | 6,701 (5,754 to 7,019) | 1.50 | 19,766 | 10,198 |
+| joint_grid | 5,104 (4,766 to 5,603) | 3,987 (3,860 to 4,927) | 1.23 | 7,482 | 6,509 |
+| tumbler | 1,258 (1,161 to 1,600) | 887 (842 to 1,094) | 1.42 | 2,003 | 1,368 |
+| mix | 1,588 (1,575 to 2,251) | 1,226 (1,077 to 1,411) | 1.41 | 3,127 | 2,577 |
+| sleep | 94.9 (88.4 to 100) | 80 (73.7 to 92.3) | 1.18 | 1,451 | 1,145 |
+| rays (ns per ray) | 545 (474 to 575) | 626 (538 to 633) | 0.88 |  |  |
 
 | scene | bodies | awake | touching | Box2D touching | boxes close | Box2D boxes close | MB | Box2D MB | allocations |
 |---|---|---|---|---|---|---|---|---|---|
@@ -36,51 +37,58 @@ With more threads, µs per step of physics2 and Box2D, the ratio in brackets:
 
 | scene | 1 thread | 2 threads | 4 threads | 8 threads |
 |---|---|---|---|---|
-| large_pyramid | 1,865 and 1,365 (1.40) | 1,445 and 764 (2.01) | 873 and 516 (1.78) | 732 and 401 (1.88) |
-| many_pyramids | 8,567 and 5,582 (1.49) | 5,156 and 2,919 (1.74) | 3,066 and 1,712 (1.82) | 2,420 and 1,168 (2.06) |
-| joint_grid | 4,691 and 3,634 (1.30) | 2,831 and 1,939 (1.46) | 1,886 and 1,275 (1.48) | 1,431 and 819 (1.75) |
-| tumbler | 1,184 and 859 (1.36) | 1,055 and 623 (1.68) | 827 and 473 (1.76) | 751 and 370 (1.98) |
-| mix | 1,593 and 1,117 (1.39) | 1,373 and 815 (1.72) | 1,103 and 589 (1.87) | 878 and 467 (1.88) |
-| sleep | 104 and 80 (1.31) | 74.8 and 47.9 (1.57) | 59.8 and 36.4 (1.49) | 48.3 and 29 (1.55) |
+| large_pyramid | 1,832 and 1,474 (1.27) | 1,465 and 793 (1.80) | 1,046 and 557 (1.79) | 773 and 418 (1.85) |
+| many_pyramids | 10,355 and 6,701 (1.50) | 7,097 and 3,939 (2.03) | 4,673 and 2,541 (1.90) | 3,274 and 1,516 (2.22) |
+| joint_grid | 5,104 and 3,987 (1.23) | 3,276 and 2,100 (1.52) | 2,192 and 1,341 (1.57) | 1,499 and 908 (1.65) |
+| tumbler | 1,258 and 887 (1.42) | 1,244 and 687 (1.81) | 1,037 and 523 (1.91) | 814 and 401 (2.01) |
+| mix | 1,588 and 1,226 (1.41) | 1,467 and 902 (1.68) | 1,039 and 640 (1.58) | 862 and 518 (1.66) |
+| sleep | 94.9 and 80 (1.18) | 73.1 and 47.1 (1.43) | 59.2 and 32.7 (1.40) | 39.8 and 28.7 (1.34) |
 
 ## 3D
 
 | scene | physics3, µs per step | Box3D, µs per step | ratio | p99 | Box3D p99 |
 |---|---|---|---|---|---|
-| large_pyramid | 3,304 (3,241 to 3,505) | 6,879 (6,650 to 9,407) | 0.49 | 3,714 | 9,407 |
-| many_pyramids | 9,446 (8,944 to 12,489) | 18,962 (18,432 to 30,112) | 0.49 | 12,163 | 28,012 |
-| joint_grid | 8,256 (8,111 to 9,186) | 10,113 (9,808 to 10,696) | 0.84 | 10,309 | 14,464 |
-| washer | 10,928 (10,788 to 12,156) | 20,629 (19,430 to 21,854) | 0.54 | 20,489 | 37,648 |
-| mix | 6,913 (6,608 to 7,655) | 11,549 (10,936 to 12,918) | 0.60 | 12,704 | 19,867 |
-| sleep | 235 (232 to 244) | 440 (430 to 451) | 0.54 | 3,574 | 6,898 |
-| rays (ns per ray) | 1,424 (1,375 to 1,449) | 1,643 (1,630 to 1,735) | 0.86 |  |  |
+| large_pyramid | 3,414 (3,371 to 3,842) | 7,375 (6,808 to 7,880) | 0.50 | 4,104 | 10,087 |
+| many_pyramids | 9,592 (8,903 to 12,508) | 20,955 (18,536 to 22,899) | 0.49 | 11,495 | 28,169 |
+| joint_grid | 9,014 (8,336 to 9,834) | 10,469 (10,048 to 10,725) | 0.85 | 11,638 | 12,528 |
+| washer | 12,759 (10,684 to 14,938) | 22,534 (20,477 to 24,688) | 0.57 | 23,886 | 35,609 |
+| mix | 7,336 (7,184 to 7,722) | 13,006 (11,357 to 17,516) | 0.56 | 13,881 | 24,197 |
+| heights | 8,286 (7,893 to 8,447) | 16,488 (15,180 to 17,546) | 0.51 | 17,311 | 23,496 |
+| mesh | 7,952 (7,405 to 9,699) | 15,662 (15,089 to 16,210) | 0.53 | 18,585 | 22,382 |
+| sleep | 241 (238 to 253) | 448 (439 to 502) | 0.53 | 3,701 | 7,293 |
+| rays (ns per ray) | 1,405 (1,366 to 1,493) | 1,704 (1,580 to 1,776) | 0.84 |  |  |
 
 | scene | bodies | awake | touching | Box3D touching | boxes close | Box3D boxes close | MB | Box3D MB | allocations |
 |---|---|---|---|---|---|---|---|---|---|
-| large_pyramid | 4096 | 4095 and 4095 | 12105 | 12105 | 12105 | 12105 | 16.1 | 19.2 | 0 |
-| many_pyramids | 10781 | 10780 and 10780 | 28420 | 28420 | 28420 | 28420 | 37.5 | 49.2 | 0 |
-| joint_grid | 10000 | 9900 and 9900 | 0 | 0 | 0 | 0 | 34.8 | 38.0 | 0 |
-| washer | 8002 | 8001 and 8001 | 13164 | 12229 | 48755 | 43785 | 44.5 | 39.3 | 26 |
-| mix | 5001 | 5000 and 5000 | 14664 | 14199 | 39191 | 51546 | 44.9 | 38.3 | 0 |
-| sleep | 10126 | 0 and 0 | 10125 | 0 | 10125 | 10125 | 24.1 | 32.0 | 0 |
+| large_pyramid | 4096 | 4095 and 4095 | 12105 | 12105 | 12105 | 12105 | 16.2 | 19.2 | 0 |
+| many_pyramids | 10781 | 10780 and 10780 | 28420 | 28420 | 28420 | 28420 | 37.6 | 49.2 | 0 |
+| joint_grid | 10000 | 9900 and 9900 | 0 | 0 | 0 | 0 | 36.3 | 38.0 | 0 |
+| washer | 8002 | 8001 and 8001 | 13164 | 12229 | 48755 | 43785 | 44.7 | 39.3 | 26 |
+| mix | 5001 | 5000 and 5000 | 14664 | 14199 | 39191 | 51546 | 45.1 | 38.3 | 0 |
+| heights | 5001 | 5000 and 5000 | 11110 | 10792 | 16888 | 18319 | 43.7 | 39.2 | 1 |
+| mesh | 5001 | 5000 and 5000 | 11092 | 10794 | 16870 | 18406 | 48.3 | 43.3 | 1 |
+| sleep | 10126 | 0 and 0 | 10125 | 0 | 10125 | 10125 | 24.2 | 32.0 | 0 |
 | rays (2219 and 2192 rays hit) | 10000 | 0 and 0 | 0 | 0 | 0 | 0 | 24.1 | 22.6 | 0 |
 
 With more threads, µs per step of physics3 and Box3D, the ratio in brackets:
 
 | scene | 1 thread | 2 threads | 4 threads | 8 threads |
 |---|---|---|---|---|
-| large_pyramid | 3,304 and 6,879 (0.49) | 2,332 and 3,879 (0.60) | 1,579 and 2,125 (0.67) | 1,047 and 1,461 (0.73) |
-| many_pyramids | 9,446 and 18,962 (0.49) | 5,768 and 9,622 (0.59) | 3,426 and 5,094 (0.65) | 2,531 and 3,128 (0.70) |
-| joint_grid | 8,256 and 10,113 (0.84) | 4,571 and 5,350 (0.84) | 2,559 and 3,120 (0.80) | 1,744 and 2,148 (0.83) |
-| washer | 10,928 and 20,629 (0.54) | 7,176 and 11,793 (0.65) | 4,561 and 7,141 (0.61) | 3,469 and 4,264 (0.80) |
-| mix | 6,913 and 11,549 (0.60) | 4,731 and 6,809 (0.69) | 3,138 and 3,821 (0.74) | 1,929 and 2,511 (0.78) |
-| sleep | 235 and 440 (0.54) | 145 and 242 (0.61) | 94.9 and 143 (0.68) | 72.9 and 102 (0.79) |
+| large_pyramid | 3,414 and 7,375 (0.50) | 2,179 and 4,100 (0.60) | 1,398 and 2,497 (0.67) | 1,041 and 1,705 (0.69) |
+| many_pyramids | 9,592 and 20,955 (0.49) | 5,382 and 10,109 (0.58) | 3,194 and 5,152 (0.62) | 2,423 and 3,232 (0.65) |
+| joint_grid | 9,014 and 10,469 (0.85) | 4,964 and 5,660 (0.86) | 2,671 and 3,082 (0.94) | 1,972 and 2,225 (0.81) |
+| washer | 12,759 and 22,534 (0.57) | 7,547 and 13,595 (0.56) | 4,582 and 7,675 (0.60) | 3,572 and 4,698 (0.76) |
+| mix | 7,336 and 13,006 (0.56) | 4,698 and 8,150 (0.59) | 2,759 and 4,165 (0.70) | 1,977 and 2,758 (0.72) |
+| heights | 8,286 and 16,488 (0.51) | 5,418 and 9,547 (0.56) | 4,516 and 5,206 (0.91) | 3,022 and 3,134 (0.92) |
+| mesh | 7,952 and 15,662 (0.53) | 5,380 and 9,685 (0.55) | 4,449 and 4,708 (0.96) | 2,814 and 2,901 (0.99) |
+| sleep | 241 and 448 (0.53) | 138 and 240 (0.59) | 87.5 and 139 (0.63) | 67.3 and 90.1 (0.71) |
 
 The time is the mean over all steps of a run: the median of 5 runs, and the fastest and slowest in
 brackets. The ratio is the median of the ratios of neighbouring runs. p99 is the time that one step
 in a hundred exceeds. "Boxes close" are pairs of shapes whose bounding boxes overlap, which are kept
 to be tested. "Allocations" counts those of the second half of the steps; the 26 in the washer
-come from lists that still grow there, and so does the one in the joint grid.
+come from lists that still grow there, and so do the single ones. A shape that touches a mesh in several
+places counts as one touching pair.
 
 ## Scenes
 
@@ -92,6 +100,8 @@ come from lists that still grow there, and so does the one in the joint grid.
 | tumbler, washer | 2,025 boxes in a turning box | 8,000 boxes in a turning drum | 750, 500 |
 | mix | 5,000 shapes of every kind rain into a bin | the same | 600 |
 | sleep | 2,000 stacks of 5 boxes come to rest and sleep | 2,025 stacks | 500 |
+| heights | | 5,000 balls, boxes, capsules and hulls fall on hills, a height field of 80,000 triangles, and roll into the valleys | 600 |
+| mesh | | the same hills as a triangle mesh | 600 |
 | rays | 10,000 rays of 60 m through 10,000 shapes | the same | |
 
 Once everything sleeps, a step takes 0.1 to 0.3 µs in all of them; the clock counts in tenths of a
@@ -100,13 +110,21 @@ follow the benchmark scenes of the two engines.
 
 ## Is it the same work?
 
-`bench/compare.py` runs 21 small scenes in 2D and 23 in 3D in both engines and compares each body at
+`bench/compare.py` runs 23 small scenes in 2D and 38 in 3D in both engines and compares each body at
 each of 300 steps; CI repeats it. Within the first second no body is more than 1 cm apart, with two
 exceptions: bodies that hit a wall at 250 m/s, and 60 solids falling into one heap in 3D, where the
-order of corners soon decides everything. There the mean height at the end agrees within 1 cm. Most
+order of corners soon decides everything. There the mean height at the end agrees within 1 cm. The
+same goes for boxes and hulls that tumble onto a mesh, and for 36 bodies on hills, which roll into other
+valleys: their mean height differs by 8 cm. Balls on a mesh agree exactly. Most
 scenes agree to a millimetre. Of the rays that start outside a shape, all agree
 within 2 cm in 3D. In 2D 21 of 2,845 do not: they graze rounded shapes, which Box2D hits up to 5 mm
 deep and these packages at the surface.
+
+On the terrain of 80,000 triangles the mean height above the ground agrees within 7 mm for each kind of
+shape, and nothing had fallen through.
+
+The wheel joint of Box3D 0.1.0 applies the motor's impulse twice when a substep begins, unless the wheel
+can be steered. The scene with a car therefore steers all four wheels.
 
 In the big scenes the number of touching pairs differs by 0 to 8 %, because heaps settle
 differently. Pairs of close boxes differ by up to 24 % in 3D.
@@ -167,5 +185,7 @@ From shorter runs during development.
   always inlined did most of it, and gave the other 3D scenes 5 to 25 %.
 - **Threads that wait** for the next colour spin and then leave. Putting them to sleep in between
   cost up to 15 ms each time on Windows, more than the whole step.
+- **The row of the static bodies** in the solver was written by every contact with the ground, always
+  with the same zeros. Leaving that out saved 6 to 10 % on terrain with 2 and 4 threads.
 - **Few bodies** are faster on one thread: 250 falling boxes and balls took 0.06 ms on one thread and
   0.10 ms on four in 2D. So `step_with` uses one thread below 4,096 bodies, contacts and joints.

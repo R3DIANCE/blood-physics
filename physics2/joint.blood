@@ -15,6 +15,9 @@ pub enum JointKind {
     Weld
     /// Drives the speed between the bodies with a limited force; a spring pulls the frames together.
     Motor
+    /// B is a wheel: it turns freely and moves along the x axis of A's frame, its suspension, on
+    /// `spring` and within `limits`. `motor` turns it.
+    Wheel
 }
 
 @derive(Copy, Eq, Show)
@@ -52,7 +55,7 @@ pub struct JointDef {
     pub collide: bool = false
     /// `Distance` only.
     pub length: f32 = 1.0
-    /// Radians for a hinge, metres for a slider and a distance.
+    /// Radians for a hinge, metres for a slider, a wheel and a distance.
     pub limits: Option<Limits> = .None
     pub motor: Option<Motor> = .None
     pub spring: Option<Spring> = .None
@@ -180,6 +183,11 @@ fn Load.total(j: Load, kind: JointKind, k: Arms) -> (math.Vec2, f32, f32) {
             // The force acts at the anchor of B.
             (p, cross(k.ra.plus(k.d), p) + j.angular, cross(k.rb, p) + j.angular)
         }
+        .Wheel => {
+            let axis = k.qa.apply(vec(1.0, 0.0))
+            let p = axis.times(j.spring + j.low - j.high).plus(left_of(axis).times(j.linear.x))
+            (p, cross(k.ra.plus(k.d), p) + j.motor, cross(k.rb, p) + j.motor)
+        }
         .Weld => (j.linear, cross(k.ra, j.linear) + j.angular, cross(k.rb, j.linear) + j.angular)
         .Motor => {
             let p = j.linear.plus(j.drive)
@@ -281,7 +289,8 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
             }
             j.linear = solve_point(mut m, s, k, j.linear, s.soft, use_bias)
         }
-        .Slider => {
+        .Slider | .Wheel => {
+            let is_wheel = s.kind is .Wheel
             let axis = k.qa.apply(vec(1.0, 0.0))
             let arm = k.ra.plus(k.d)
             let a1 = cross(arm, axis)
@@ -294,7 +303,14 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
                 j.spring += d
                 m.push(s, axis.times(d), d * a1, d * a2)
             }
-            if def.motor is .Some(motor) {
+            if is_wheel {
+                if def.motor is .Some(motor) {
+                    let new = physics.within(j.motor + turn_mass * (motor.speed - (m.wb - m.wa)), -h * motor.max, h * motor.max)
+                    let d = new - j.motor
+                    j.motor = new
+                    m.push(s, math.Vec2.ZERO, d, d)
+                }
+            } else if def.motor is .Some(motor) {
                 let speed = axis.dotted(m.vb.minus(m.va)) + a2 * m.wb - a1 * m.wa
                 let new = physics.within(j.motor + mass * (motor.speed - speed), -h * motor.max, h * motor.max)
                 let d = new - j.motor
@@ -324,6 +340,18 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
             let side = left_of(axis)
             let s1 = cross(arm, side)
             let s2 = cross(k.rb, side)
+            if is_wheel {
+                let k11 = s.ma.mass + s.mb.mass + ia * s1 * s1 + ib * s2 * s2
+                let speed = side.dotted(m.vb.minus(m.va)) + s2 * m.wb - s1 * m.wa
+                let d = if use_bias {
+                    -s.soft.mass * over(k11) * (speed + s.soft.bias * side.dotted(k.d)) - s.soft.impulse * j.linear.x
+                } else {
+                    -over(k11) * speed
+                }
+                j.linear.x += d
+                m.push(s, side.times(d), s1 * d, s2 * d)
+                return
+            }
             let c = vec(side.dotted(m.vb.minus(m.va)) + s2 * m.wb - s1 * m.wa, m.wb - m.wa)
             if use_bias { c = along(c, s.soft.bias, vec(side.dotted(k.d), k.qa.to(k.qb).angle())) }
             let k22 = ia + ib
@@ -594,7 +622,8 @@ fn World.is_joined(w: World, a: u32, b: u32) -> bool {
 @derive(Copy)
 pub struct JointView {
     pub def: JointDef
-    /// The angle of a hinge, the place of a slider or the distance.
+    /// The angle of a hinge, the place of a slider, the suspension of a wheel or the
+    /// distance.
     pub place: f32
     /// What the joint does to B, in newtons and newton metres, during the last step.
     pub force: math.Vec2
@@ -613,7 +642,7 @@ pub fn World.joint(w: World, id: physics.JointId) -> Option<JointView> {
     let axis = qa.apply(vec(1.0, 0.0))
     let (place, error) = match j.def.kind {
         .Distance => (norm(d), if j.def.limits is .None && j.def.spring is .None && j.def.motor is .None { (norm(d) - j.def.length).abs() } else { 0.0 })
-        .Slider => (axis.dotted(d), cross(axis, d).abs())
+        .Slider | .Wheel => (axis.dotted(d), cross(axis, d).abs())
         _ => (qa.to(b.q.mul(j.def.at_b.q)).angle(), norm(d))
     }
     .Some(JointView { def: j.def, place: place, force: j.force, torque: j.torque, error: error })
