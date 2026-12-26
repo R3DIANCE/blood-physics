@@ -8,8 +8,8 @@ the full description, the measurements and the 3D package. Based on
 ![Shapes rain on a hinged bridge, a pyramid and a driven wheel](https://raw.githubusercontent.com/R3DIANCE/blood-physics/main/docs/2d.gif)
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.4.1 --path physics2
-blood pkg add github:R3DIANCE/blood-physics@v0.4.1 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.4.2 --path physics2
+blood pkg add github:R3DIANCE/blood-physics@v0.4.2 --path core --name physics
 blood pkg add math
 ```
 

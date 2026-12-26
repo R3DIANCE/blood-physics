@@ -78,7 +78,12 @@ pub fn box_at(half_width: f32, half_height: f32, at: Pose, radius: f32) -> Shape
     .Polygon(p)
 }
 
-/// The convex hull of 3 to 8 points. Points that lie on an edge of the others are left out.
+/// The convex hull of 3 to 8 points. Points inside it are left out, and corners that stick out by no
+/// more than a thousandth of its size (the diagonal of the box around it) and no more than 1 cm. So no
+/// point is further outside than that, however thin the shape is and however sharp its corners are.
+///
+/// Fails with `.BadShape` for fewer than 3 or more than 8 points and for what is flat, that is less than
+/// 5 mm from the centre to a side. Fails with `.BadNumber` for coordinates that are not finite or too large.
 pub fn polygon(points: [math.Vec2]) -> Shape fails { physics.Refused } { rounded_polygon(points, 0.0)? }
 
 /// [[polygon]] with edges moved out by `radius`.
@@ -100,61 +105,98 @@ pub fn rounded_polygon(points: [math.Vec2], radius: f32) -> Shape fails { physic
     s
 }
 
-/// Gift wrapping: from each corner to the one with no point further right. Close points and
-/// corners that hardly bend are dropped.
+/// Twice the area of the triangle, positive if it goes counterclockwise. In double precision, as points
+/// in nearly one line would else seem to be on the wrong side of it.
+@inline(always)
+fn doubled_area(a: math.Vec2, b: math.Vec2, c: math.Vec2) -> f64 {
+    (b.x.to_f64() - a.x.to_f64()) * (c.y.to_f64() - a.y.to_f64()) - (b.y.to_f64() - a.y.to_f64()) * (c.x.to_f64() - a.x.to_f64())
+}
+
+/// The square of the distance from `v` to the line from `a` to `b`, which ends there.
+fn off_edge_sq(a: math.Vec2, b: math.Vec2, v: math.Vec2) -> f64 {
+    let ex = b.x.to_f64() - a.x.to_f64()
+    let ey = b.y.to_f64() - a.y.to_f64()
+    let dx = v.x.to_f64() - a.x.to_f64()
+    let dy = v.y.to_f64() - a.y.to_f64()
+    let ee = ex * ex + ey * ey
+    let t = if ee > 0.0 { ((dx * ex + dy * ey) / ee).max(0.0).min(1.0) } else { 0.0 }
+    let x = dx - t * ex
+    let y = dy - t * ey
+    x * x + y * y
+}
+
+/// The corners of the convex hull, counterclockwise from the lowest, the leftmost of those.
 fn hull_of(points: [math.Vec2]) -> ([math.Vec2; 8], u64) fails { physics.Refused } {
-    let out: [math.Vec2; 8] = [math.Vec2.ZERO; 8]
     if points.len() < 3 || points.len() > MAX_CORNERS { fail .BadShape }
+    // From the lowest to the highest, each only once.
     let ps: [math.Vec2; 8] = [math.Vec2.ZERO; 8]
     let n: u64 = 0
+    let lo = points[0]
+    let hi = lo
     for v in points {
         if !is_sane(v) { fail .BadNumber }
-        let is_new = true
-        for j in 0..n {
-            if v.distance_sq(ps[j]) < 0.25 * physics.SLOP * physics.SLOP { is_new = false }
-        }
-        if is_new {
-            ps[n] = v
-            n += 1
-        }
+        lo = low(lo, v)
+        hi = high(hi, v)
+        let at = n
+        while at > 0 && (v.y < ps[at - 1].y || (v.y == ps[at - 1].y && v.x < ps[at - 1].x)) { at -= 1 }
+        if at > 0 && ps[at - 1] == v { continue }
+        for j in 0..n - at { ps[n - j] = ps[n - j - 1] }
+        ps[at] = v
+        n += 1
     }
     if n < 3 { fail .BadShape }
-    // The lowest point, the leftmost of those, is a corner for certain.
-    let first: u64 = 0
-    for i in 1..n {
-        if ps[i].y < ps[first].y || (ps[i].y == ps[first].y && ps[i].x < ps[first].x) { first = i }
-    }
+    // Up the right side and down the left, taking back corners that do not bend to the left.
+    // Such a corner is in the list until the next point, so there can be more than 8.
+    let all: [math.Vec2; 16] = [math.Vec2.ZERO; 16]
     let count: u64 = 0
-    let at = first
-    loop {
-        out[count] = ps[at]
+    for i in 0..n {
+        while count >= 2 && doubled_area(all[count - 2], all[count - 1], ps[i]) <= 0.0 { count -= 1 }
+        all[count] = ps[i]
         count += 1
-        let next = if at == 0 { 1 } else { 0u64 }
-        for i in 0..n {
-            if i == at || i == next { continue }
-            let e = ps[next].minus(ps[at])
-            let d = ps[i].minus(ps[at])
-            let side = cross(e, d)
-            if side < 0.0 || (side == 0.0 && d.length_sq() > e.length_sq()) { next = i }
-        }
-        at = next
-        if at == first || count == n { break }
     }
-    // Drop corners that lie nearly on the line between their neighbours.
-    let i: u64 = 0
-    while i < count && count >= 3 {
-        let a = out[(i + count - 1) % count]
-        let b = out[i]
-        let c = out[(i + 1) % count]
-        if cross(b.minus(a), unit(c.minus(a))) <= 2.0 * physics.SLOP {
-            for j in i..count - 1 { out[j] = out[j + 1] }
-            count -= 1
-            i = 0
-        } else {
-            i += 1
+    let right = count
+    for k in 1..n {
+        let v = ps[n - 1 - k]
+        while count > right && doubled_area(all[count - 2], all[count - 1], v) <= 0.0 { count -= 1 }
+        // The last one is the first again.
+        if k + 1 < n {
+            all[count] = v
+            count += 1
         }
     }
     if count < 3 { fail .BadShape }
+    // Drop corners that hardly stick out, the least first, while everything dropped stays that near.
+    // What counts is the way to the edge that replaces a corner, not to the line through it: the tip of a
+    // sliver is on that line, but far beyond the edge.
+    let wide = hi.x.to_f64() - lo.x.to_f64()
+    let tall = hi.y.to_f64() - lo.y.to_f64()
+    let most = (2.0 * physics.SLOP).to_f64()
+    let limit = (1.0e-6 * (wide * wide + tall * tall)).min(most * most)
+    let out: [math.Vec2; 8] = [math.Vec2.ZERO; 8]
+    for i in 0..count { out[i] = all[i] }
+    let whole = count
+    loop {
+        let least = limit
+        let which = count
+        for i in 0..count {
+            let a = out[if i > 0 { i - 1 } else { count - 1 }]
+            let c = out[if i + 1 < count { i + 1 } else { 0u64 }]
+            let off = off_edge_sq(a, c, out[i])
+            if off > least || (off == least && which < count) { continue }
+            let is_near = true
+            for j in 0..whole {
+                if doubled_area(a, c, all[j]) < 0.0 && off_edge_sq(a, c, all[j]) > limit { is_near = false }
+            }
+            if is_near {
+                least = off
+                which = i
+            }
+        }
+        if which == count { break }
+        count -= 1
+        if count < 3 { fail .BadShape }
+        for j in which..count { out[j] = out[j + 1] }
+    }
     (out, count)
 }
 
@@ -197,7 +239,7 @@ pub fn Shape.check(s: Shape) fails { physics.Refused } {
             for i in 0..p.len() {
                 if !is_sane(p.corner(i)) || !is_sane(p.normal(i)) { fail .BadNumber }
                 let next = if i + 1 < p.len() { i + 1 } else { 0u64 }
-                if p.corner(i).distance_sq(p.corner(next)) < 0.25 * physics.SLOP * physics.SLOP { fail .BadShape }
+                if p.corner(i) == p.corner(next) { fail .BadShape }
                 // A flat box has corners apart but no inside.
                 if p.normal(i).dotted(p.corner(i).minus(p.center)) < physics.SLOP { fail .BadShape }
             }
@@ -241,6 +283,10 @@ pub fn Shape.mass(s: Shape, density: f32) -> Mass {
 fn polygon_mass(p: Polygon, density: f32) -> Mass {
     let v: [math.Vec2; 8] = [math.Vec2.ZERO; 8]
     let n = p.len()
+    if p.radius > 0.0 {
+        // Pushing out a corner sharper than a right angle leaves out much of the rounding beside it.
+        for i in 0..n { if p.normal((i + n - 1) % n).dotted(p.normal(i)) < -1.0e-3 { return rounded_mass(p, density) } }
+    }
     for i in 0..n {
         v[i] = p.corner(i)
         // Rounded edges are counted by pushing the corners out.
@@ -263,6 +309,42 @@ fn polygon_mass(p: Polygon, density: f32) -> Mass {
     let c = sum.times(1.0 / area)
     let mass = density * area
     Mass { mass: mass, center: r.plus(c), inertia: density * inertia - mass * c.dotted(c) }
+}
+
+/// The exact mass of a rounded polygon: its inside, a strip along each side and a sector at each corner.
+fn rounded_mass(p: Polygon, density: f32) -> Mass {
+    let n = p.len()
+    let rr = p.radius * p.radius
+    let o = p.corner(0)
+    let area: f32 = 0.0
+    // The first and second moments about `o`.
+    let sum = math.Vec2.ZERO
+    let square: f32 = 0.0
+    for i in 0..n {
+        let e1 = p.corner(i).minus(o)
+        let e2 = p.corner(if i + 1 < n { i + 1 } else { 0u64 }).minus(o)
+        let d = 0.5 * cross(e1, e2)
+        area += d
+        sum = along(sum, d / 3.0, e1.plus(e2))
+        square += d / 6.0 * (e1.dotted(e1) + e1.dotted(e2) + e2.dotted(e2))
+        let m = p.normal(i)
+        let long = norm(e2.minus(e1))
+        let strip = long * p.radius
+        let c = along(mix(e1, e2, 0.5), 0.5 * p.radius, m)
+        area += strip
+        sum = along(sum, strip, c)
+        square += strip * (c.dotted(c) + (long * long + rr) / 12.0)
+        let k = p.normal(if i > 0 { i - 1 } else { n - 1 })
+        let angle = physics.atan2(cross(k, m), k.dotted(m))
+        let sector = 0.5 * angle * rr
+        let off = vec(m.y - k.y, k.x - m.x).times(rr * p.radius / 3.0)
+        area += sector
+        sum = along(sum, sector, e1).plus(off)
+        square += sector * (e1.dotted(e1) + 0.5 * rr) + 2.0 * e1.dotted(off)
+    }
+    let c = sum.times(1.0 / area)
+    let mass = density * area
+    Mass { mass: mass, center: o.plus(c), inertia: density * square - mass * c.dotted(c) }
 }
 
 /// The tight box around the shape at `at`.

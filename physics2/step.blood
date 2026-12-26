@@ -201,7 +201,8 @@ fn World.renew(w: World, mut c: Contact, e: u32) -> u64 {
         // The turn of B against A since then.
         let turn = da.c * db.s - da.s * db.c
         let far = norm(at.p.minus(c.apart)) + most * turn.abs()
-        let limit = if was { physics.RECYCLE } else { physics.SPECULATIVE }
+        // A body that was stopped right at a surface needs its contact now, not after 2 cm more.
+        let limit = if was { physics.RECYCLE } else if ((a.flags | b.flags) & STOPPED) != 0 { 0.0 } else { physics.SPECULATIVE }
         if da.c > physics.RECYCLE_COS && db.c > physics.RECYCLE_COS && far < limit {
             let d = b.center.minus(a.center)
             for i in 0..c.n {
@@ -550,6 +551,7 @@ fn World.settle_body(w: World, mut b: Body, i: u32, solved: State, dt: f32, max_
     } else {
         b.sleep_time += dt
     }
+    b.flags = b.flags & ~STOPPED
     b.c0 = b.center
     b.q0 = b.pose.q
     if is_moving { .Moving } else { .Resting }
@@ -683,7 +685,9 @@ fn World.swept(w: World, mut b: Body, i: u32, dt: f32, trees: u64, mut found: Ve
             }
         }
     }
+    b.flags = b.flags & ~STOPPED
     if first < 1.0 {
+        b.flags = b.flags | STOPPED
         let at = sweep.pose_at(first)
         b.pose = Pose { p: at.p.plus(base), q: at.q }
         b.center = mix(sweep.c0, sweep.c1, first).plus(base)

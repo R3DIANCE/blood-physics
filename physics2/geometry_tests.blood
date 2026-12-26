@@ -71,34 +71,147 @@ fn moved(o: Outline, at: Pose) -> Outline {
     m
 }
 
-test "polygons of hard point sets are convex" (seed: u64) {
+/// Point sets that are hard to make a polygon of.
+fn hard_points(mut d: Dice, kind: u64) -> Vec<math.Vec2> {
+    let size = match d.below(3) { 0 => d.in(0.02, 0.2), 1 => d.in(0.2, 3.0), _ => d.in(3.0, 900.0) }
+    let at = if d.below(3) == 0 { vec(d.in(-20.0, 20.0) * size, d.in(-20.0, 20.0) * size) } else { math.Vec2.ZERO }
+    let fine = size * match d.below(4) { 0 => 1.0e-6, 1 => 1.0e-4, 2 => 1.0e-3, _ => 1.0e-2 }
+    // From half a centimetre thick to as thick as long.
+    let thin = physics.least(physics.most(size * match d.below(3) { 0 => 0.0, 1 => 0.02, _ => 0.2 }, d.in(0.005, 0.05)), size)
+    let turned = Rot.new(d.in(-3.1, 3.1))
+    let points: Vec<math.Vec2> = []
+    for i in 0..3 + d.below(6) {
+        let (c, s) = physics.cos_sin(d.in(-3.1, 3.1))
+        let v = match kind {
+            // A circle, and a square with many points on two sides.
+            0 => vec(size * c, size * s)
+            1 => if i % 2 == 0 { vec(d.in(-size, size), size + d.in(-fine, fine)) } else { vec(-size + d.in(-fine, fine), d.in(-size, size)) }
+            // A sliver, and a needle with its tip at one end.
+            2 => vec(d.in(-size, size), thin * s)
+            3 => if i == 0 { vec(size, 0.0) } else { vec(d.in(-size, -0.9 * size), d.in(-thin, thin)) }
+            // A blade: a tip and points along its two sides.
+            4 => {
+                let x = d.in(0.0, 1.0)
+                if i == 0 { vec(0.0, 0.0) } else { vec(2.0 * size * x, (if i % 2 == 0 { thin } else { -thin }) * x + d.in(-fine, fine)) }
+            }
+            // Nearly equal points.
+            _ => vec((i & 1).to_f32() * size + d.in(-fine, fine), (i >> 1 & 1).to_f32() * size + d.in(-fine, fine))
+        }
+        points.push(turned.apply(v).add(at))
+        // Now and then the same point twice.
+        if points.len() < 8 && d.below(8) == 0 { points.push(points[points.len() - 1]) }
+        if points.len() == 8 { break }
+    }
+    points
+}
+
+/// The diagonal of the box around the points.
+fn extent(points: Vec<math.Vec2>) -> f64 {
+    let (a, b) = (points[0], points[0])
+    for v in points {
+        a = low(a, v)
+        b = high(b, v)
+    }
+    let (x, y) = (b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64())
+    (x * x + y * y).sqrt()
+}
+
+/// Twice the area of a triangle, positive if counterclockwise.
+fn doubled(a: math.Vec2, b: math.Vec2, c: math.Vec2) -> f64 {
+    (b.x.to_f64() - a.x.to_f64()) * (c.y.to_f64() - a.y.to_f64()) - (b.y.to_f64() - a.y.to_f64()) * (c.x.to_f64() - a.x.to_f64())
+}
+
+fn span(a: math.Vec2, b: math.Vec2) -> f64 {
+    let (x, y) = (b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64())
+    (x * x + y * y).sqrt()
+}
+
+/// How far `v` is from the line between `a` and `b`.
+fn off_line(a: math.Vec2, b: math.Vec2, v: math.Vec2) -> f64 {
+    let e = (b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64())
+    let d = (v.x.to_f64() - a.x.to_f64(), v.y.to_f64() - a.y.to_f64())
+    let ee = e.0 * e.0 + e.1 * e.1
+    let t = if ee > 0.0 { ((d.0 * e.0 + d.1 * e.1) / ee).max(0.0).min(1.0) } else { 0.0 }
+    let (x, y) = (d.0 - t * e.0, d.1 - t * e.1)
+    (x * x + y * y).sqrt()
+}
+
+/// The furthest that a point of the set lies outside the polygon, in double precision.
+fn Polygon.lost(p: Polygon, points: Vec<math.Vec2>) -> f64 {
+    let worst: f64 = 0.0
+    for v in points {
+        let near: f64 = 1.0e30
+        let inside = true
+        for i in 0..p.len() {
+            let (a, b) = (p.corner(i), p.corner((i + 1) % p.len()))
+            if doubled(a, b, v) < 0.0 { inside = false }
+            near = near.min(off_line(a, b, v))
+        }
+        if !inside { worst = worst.max(near) }
+    }
+    worst
+}
+
+/// The area of the convex hull by trying every pair of points as an edge, the slow way.
+fn slow_area(points: Vec<math.Vec2>) -> f64 {
+    let sum: f64 = 0.0
+    let o = points[0]
+    for i in 0..points.len() {
+        for j in 0..points.len() {
+            let (a, b) = (points[i], points[j])
+            if a == b { continue }
+            let is_edge = true
+            for k in 0..points.len() {
+                let v = points[k]
+                let side = doubled(a, b, v)
+                // Of points in one line only the outermost two make the edge, and of equal ones the first.
+                if side < 0.0 || (side == 0.0 && (span(a, v) > span(a, b) || span(b, v) > span(a, b))) { is_edge = false }
+                if (k < i && v == a) || (k < j && v == b) { is_edge = false }
+            }
+            if is_edge { sum += 0.5 * doubled(o, a, b) }
+        }
+    }
+    sum
+}
+
+/// What is wrong with a polygon made of these points.
+fn Polygon.flaw(p: Polygon, points: Vec<math.Vec2>) -> str {
+    let n = p.len()
+    let size = extent(points)
+    if n < 3 || n > MAX_CORNERS { return "${n} corners" }
+    for i in 0..n {
+        let (a, b) = (p.corner(i), p.corner((i + 1) % n))
+        for j in 0..n {
+            if j == i || j == (i + 1) % n { continue }
+            if doubled(a, b, p.corner(j)) <= 0.0 { return "side ${i} has corner ${j} outside" }
+        }
+        if !points.contains(a) { return "corner ${i} is not one of the points" }
+        if !near(norm(p.normal(i)), 1.0, 1.0e-6) { return "normal ${i} has length ${norm(p.normal(i))}" }
+        if p.normal(i).dot(b.sub(a)).abs() > 1.0e-6 * norm(b.sub(a)) { return "normal ${i} is not square to its side" }
+    }
+    let lost = p.lost(points)
+    if lost > 1.001e-3 * size || lost > 0.01001 { return "${lost} of a point lost, size ${size}" }
+    // The hull can only have lost a strip along its outline.
+    let around: f64 = 0.0
+    let area: f64 = 0.0
+    for i in 0..n {
+        around += span(p.corner(i), p.corner((i + 1) % n))
+        area += 0.5 * doubled(p.corner(0), p.corner(i), p.corner((i + 1) % n))
+    }
+    let whole = slow_area(points)
+    if area > whole + 1.0e-12 * size * size || whole - area > lost * (around + 8.0 * lost) + 1.0e-12 * size * size { return "area ${area}, should be ${whole}" }
+    ""
+}
+
+test "polygons of hard point sets keep every corner" (seed: u64) {
     let d = Dice { state: seed }
     let built: u64 = 0
-    for k in 0..2000u64 {
-        let size = match d.below(3) { 0 => d.in(0.02, 0.2), 1 => d.in(0.2, 3.0), _ => d.in(3.0, 900.0) }
-        let at = if d.below(3) == 0 { vec(d.in(-20.0, 20.0) * size, d.in(-20.0, 20.0) * size) } else { math.Vec2.ZERO }
-        let fine = size * match d.below(3) { 0 => 1.0e-5, 1 => 1.0e-3, _ => 1.0e-2 }
-        let (tc, ts) = physics.cos_sin(d.in(-3.1, 3.1))
-        let points: Vec<math.Vec2> = []
-        for i in 0..3 + d.below(6) {
-            let (c, s) = physics.cos_sin(d.in(-3.1, 3.1))
-            // A circle, a square with many points on its sides, a sliver, nearly equal points.
-            let v = match k % 4 {
-                0 => vec(size * c, size * s)
-                1 => if i % 2 == 0 { vec(d.in(-size, size), size + d.in(-fine, fine)) } else { vec(-size + d.in(-fine, fine), d.in(-size, size)) }
-                2 => vec(d.in(-size, size), 0.02 * size * s)
-                _ => vec((i & 1).to_f32() * size + d.in(-fine, fine), (i >> 1 & 1).to_f32() * size + d.in(-fine, fine))
-            }
-            points.push(vec(tc * v.x - ts * v.y + at.x, ts * v.x + tc * v.y + at.y))
-        }
-        if catch_shape(points, 0.0) is .Some(.Polygon(p)) {
-            built += 1
-            let n = p.count.to_u64()
-            for i in 0..n {
-                let a = vec(p.vx[i], p.vy[i])
-                let normal = vec(p.nx[i], p.ny[i])
-                // Every other corner is clearly inside each side.
-                for j in 0..n { if j != i && j != (i + 1) % n { assert normal.dot(vec(p.vx[j], p.vy[j]).minus(a)) < 0.0 } }
+    for k in 0..1200u64 {
+        let points = hard_points(mut d, k % 6)
+        for radius in [0.0f32, 0.1] {
+            if catch_shape(points, radius) is .Some(.Polygon(p)) {
+                built += 1
+                assert p.flaw(points) == ""
             }
         }
     }
@@ -180,6 +293,125 @@ test "mass and centre agree with counting small squares" (seed: u64) {
         assert near(m.mass, mass, 0.02 * mass + 0.01)
         assert near(m.center.x, c.x, 0.01) && near(m.center.y, c.y, 0.01)
         assert near(m.inertia, inertia, 0.03 * inertia + 0.01)
+    }
+}
+
+/// A sharp polygon along the x axis, `long` metres from tip to base, its base `thick` high.
+fn needle(long: f32, thick: f32, radius: f32) -> Polygon {
+    match catch_shape([vec(0.0, 0.0), vec(-long, 0.5 * thick), vec(-long, -0.5 * thick)], radius) { .Some(.Polygon(p)) => p, _ => Polygon {} }
+}
+
+test "polygons that once lost a corner" {
+    // Rounding made a point behind look as if it were to the right, and the corner after it was passed
+    // over: (-0.13, 0.92) was 16 cm outside.
+    let corner: Vec<math.Vec2> = [
+        vec(0.53917706, 0.62521225), vec(-0.8448725, 0.047062337), vec(-0.12636277, 0.92228234), vec(-1.0373775, -0.38426033),
+        vec(0.49562177, 0.64466316), vec(-0.5687326, 0.6657095), vec(0.1289748, 0.8083139),
+    ]
+    if catch_shape(corner, 0.0) is .Some(.Polygon(p)) { assert p.flaw(corner) == "" } else { assert false }
+    // The tip was within 1 cm of the line through its neighbours, but 10 m from both.
+    let tip: Vec<math.Vec2> = [vec(0.0, 0.0), vec(-10.0, 0.0), vec(-10.0, 0.04), vec(-9.999, 0.05), vec(-5.0, 0.025)]
+    if catch_shape(tip, 0.0) is .Some(.Polygon(p)) { assert p.flaw(tip) == "" } else { assert false }
+    // Too flat is an error, not a smaller shape.
+    assert needle(10.0, 0.04, 0.0).len() == 3
+    assert needle(10.0, 0.01, 0.0).len() == 0
+}
+
+/// The mass counted in cells, as many along the shape as across it.
+fn counted(s: Shape) -> Mass {
+    let b = s.bounds(Pose {})
+    let n: u64 = 700
+    let cell = b.hi.sub(b.lo).scale(1.0 / n.to_f32())
+    let (area, cx, cy, about): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let mid = b.lo.add(b.hi).scale(0.5)
+    for i in 0..n {
+        for j in 0..n {
+            let v = vec((i.to_f32() + 0.5) * cell.x, (j.to_f32() + 0.5) * cell.y).sub(mid.sub(b.lo))
+            if s.has_point(v.add(mid)) {
+                area += 1.0
+                cx += v.x.to_f64()
+                cy += v.y.to_f64()
+                about += v.x.to_f64() * v.x.to_f64() + v.y.to_f64() * v.y.to_f64()
+            }
+        }
+    }
+    let one = cell.x.to_f64() * cell.y.to_f64()
+    let c = (cx / area, cy / area)
+    Mass {
+        mass: (area * one).to_f32(), center: mid.add(vec(c.0.to_f32(), c.1.to_f32())),
+        inertia: ((about - area * (c.0 * c.0 + c.1 * c.1)) * one).to_f32(),
+    }
+}
+
+test "thin and sharp shapes have the right mass" (seed: u64) {
+    let d = Dice { state: seed + 7 }
+    for k in 0..4u64 {
+        let long = d.in(0.3, 20.0)
+        let radius = if k % 2 == 0 { 0.0 } else { d.in(0.02, 0.3) }
+        let p = needle(long, d.in(0.05, 0.3), radius)
+        assert p.len() == 3
+        let s = Shape.Polygon(p)
+        let m = s.mass(1.0)
+        let c = counted(s)
+        assert near(m.mass, c.mass, 0.01 * c.mass)
+        assert near(m.center.x, c.center.x, 0.005 * long) && near(m.center.y, 0.0, 0.002)
+        assert near(m.inertia, c.inertia, 0.015 * c.inertia)
+        // The same anywhere else, as far as `f32` goes.
+        let at = Pose { p: d.spot(100.0), q: Rot.new(d.in(-3.0, 3.0)) }
+        if catch_shape([at.apply(p.corner(0)), at.apply(p.corner(1)), at.apply(p.corner(2))], radius) is .Some(e) {
+            let w = e.mass(1.0)
+            assert near(w.mass, m.mass, 0.002 * m.mass) && near(w.inertia, m.inertia, 0.002 * m.inertia)
+            assert norm(w.center.sub(at.apply(m.center))) < 0.001 * long + 0.0002
+        } else { assert false }
+    }
+}
+
+test "contacts and distances of sharp polygons" (seed: u64) {
+    let d = Dice { state: seed + 8 }
+    let touching: u64 = 0
+    for k in 0..3000u64 {
+        let ra = if k % 2 == 0 { 0.0 } else { d.in(0.0, 0.1) }
+        let a = needle(d.in(0.5, 4.0), d.in(0.05, 0.3), ra)
+        let b = if k % 3 == 0 { some_polygon(mut d, 0.6, 0.0) } else { needle(d.in(0.5, 4.0), d.in(0.05, 0.3), ra) }
+        let at = d.pose(1.5)
+        // Every fourth has its tip close to the tip or the side of the other.
+        if k % 4 == 0 { at.p = vec(d.in(-0.5, 0.02), d.in(-0.1, 0.1)) }
+        let t = touch_polygons(a, b, at)
+        if t.n > 0 { touching += 1 }
+        let (oa, ob) = (a.outline(), moved(b.outline(), at))
+        check_touch(oa, ob, t, false)
+        // What overlaps always has contact points.
+        let g = distance(oa, ob, Pose {})
+        if crosses(oa, ob) {
+            assert g.distance < 1.0e-4 && t.n > 0
+        } else {
+            assert near(g.distance, slow_distance(oa, ob), 2.0e-4)
+        }
+        if g.distance < oa.radius + ob.radius - 0.001 { assert t.n > 0 }
+    }
+    assert touching > 500
+}
+
+test "sweeps and casts stop at a tip" (seed: u64) {
+    let d = Dice { state: seed + 9 }
+    for k in 0..300u64 {
+        let a = needle(d.in(0.5, 5.0), d.in(0.04, 0.2), 0.0).outline()
+        let b = needle(d.in(0.5, 5.0), d.in(0.04, 0.2), 0.0).outline()
+        // Tip against tip, and a tip against a wall.
+        let wall = k % 2 == 0
+        let target = if wall { Outline.line(vec(0.0, -5.0), vec(0.0, 5.0), 0.0) } else { a }
+        let q = Rot.new(if wall { d.in(-0.5, 0.5) } else { 3.14159265 })
+        let from = vec(if wall { -d.in(3.0, 9.0) } else { d.in(3.0, 9.0) }, if wall { 0.0 } else { d.in(-0.001, 0.001) })
+        let at = Pose { p: from, q: q }
+        let way = vec(-2.0 * from.x, 0.0)
+        let room = distance(target, b, at).distance
+        if cast_outline(target, b, at, way, 1.0) is .Some(h) {
+            assert near(h.fraction * norm(way), room, 0.02)
+        } else { assert false }
+        let sb = Sweep { local: math.Vec2.ZERO, c0: from, c1: from.add(way), q0: q, q1: q }
+        if first_touch(target, Sweep {}, b, sb, 1.0) is .Some(f) {
+            assert near(f * norm(way), room, 0.02)
+        } else { assert false }
     }
 }
 

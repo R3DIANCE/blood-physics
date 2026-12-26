@@ -546,7 +546,7 @@ test "the same calls give the same bits, on any number of threads" {
             assert x == a && y == c
         }
         // The same on every machine, in every build. Changes when the solver or the scene does.
-        assert a == 16817133303032789201
+        assert a == 16090317323905037500
     }
 }
 
@@ -772,3 +772,63 @@ fn fallen(seed: u64, as_chain: bool, speed: f32) -> u64 {
 test "nothing that is shot at rough ground gets through it" (seed: u64) {
     for as_chain in [false, true] { assert fallen(seed, as_chain, 60.0 + 60.0 * (seed % 4).to_f32()) == 0 }
 }
+
+test "needles land on their tips and do not pass through walls" (seed: u64) {
+    let d = Dice { state: seed + 90 }
+    let w = World.new(WorldDef {})
+    let ground = w.add_body(BodyDef { kind: .Static })?
+    let _ = w.add_shape(ground, box_at(100.0, 0.5, Pose { p: vec(0.0, -0.5) }, 0.0), ShapeDef {})?
+    let _ = w.add_shape(ground, box_at(0.05, 20.0, Pose { p: vec(60.0, 20.0) }, 0.0), ShapeDef {})?
+    let ids: Vec<physics.BodyId> = []
+    let shapes: Vec<Polygon> = []
+    for k in 0..12u64 {
+        let p = needle(d.in(0.5, 3.0), d.in(0.05, 0.3), if k % 3 == 0 { 0.02 } else { 0.0 })
+        // Half of them fall tip first, the others fly at the wall tip first.
+        let falls = k % 2 == 0
+        let id = w.add_body(BodyDef {
+            pose: Pose { p: if falls { vec(-60.0 + 8.0 * k.to_f32(), 0.5) } else { vec(30.0, 4.0 + 2.0 * k.to_f32()) }, q: Rot.new(if falls { -1.5707963 + d.in(-0.3, 0.3) } else { 0.0 }) },
+            velocity: if falls { vec(0.0, -5.0) } else { vec(d.in(50.0, 300.0), 0.0) },
+        })?
+        let _ = w.add_shape(id, Shape.Polygon(p), ShapeDef { density: 10.0 })?
+        ids.push(id)
+        shapes.push(p)
+    }
+    for i in 0..900u64 {
+        let _ = w.step(1.0 / 60.0)
+        for k in 0..ids.len() {
+            if w.body(ids[k]) is .Some(b) {
+                let c = b.pose.apply(shapes[k].center)
+                // The impact may press a thin one in a little.
+                assert c.y > -0.02 && c.x < 60.0
+                // Once the impact is over, no corner is far inside the ground.
+                if i > 600 { for j in 0..3u64 { assert b.pose.apply(shapes[k].corner(j)).y > shapes[k].radius - 0.02 } }
+            } else { assert false }
+        }
+    }
+}
+
+/// How many of 200 needles shot tip first at a thin wall end up behind it.
+fn needles_behind(seed: u64) -> u64 {
+    let d = Dice { state: seed + 91 }
+    let w = World.new(WorldDef { gravity: math.Vec2.ZERO })
+    let wall = (try w.add_body(BodyDef { kind: .Static })).ok() ?? physics.BodyId.NONE
+    let _ = (try w.add_shape(wall, box(0.05, 1000.0), ShapeDef {})).ok()
+    let ids: Vec<physics.BodyId> = []
+    let middles: Vec<math.Vec2> = []
+    for k in 0..200u64 {
+        let p = needle(d.in(0.3, 4.0), d.in(0.05, 0.3), if k % 3 == 0 { 0.02 } else { 0.0 })
+        let id = (try w.add_body(BodyDef {
+            pose: Pose { p: vec(-d.in(5.0, 25.0), 8.0 * k.to_f32() - 800.0), q: Rot.new(if k % 2 == 0 { 0.0 } else { d.in(-0.2, 0.2) }) },
+            velocity: vec(d.in(20.0, 390.0), 0.0),
+        })).ok() ?? physics.BodyId.NONE
+        let _ = (try w.add_shape(id, Shape.Polygon(p), ShapeDef {})).ok()
+        ids.push(id)
+        middles.push(p.center)
+    }
+    for _ in 0..90u64 { let _ = w.step(1.0 / 60.0) }
+    let behind: u64 = 0
+    for k in 0..200u64 { if view(w, ids[k]).pose.apply(middles[k]).x > 0.0 { behind += 1 } }
+    behind
+}
+
+test "needles do not pass through a thin wall" (seed: u64) { assert needles_behind(seed) == 0 }

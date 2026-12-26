@@ -100,6 +100,8 @@ const NO_SLEEP: u32 = 4
 const OWN_MASS: u32 = 8
 /// It is equally hard to turn about every axis, so that spinning needs no gyroscopic term.
 const ROUND: u32 = 16
+/// The last step stopped it at something before its way was over.
+const STOPPED: u32 = 32
 
 /// The part of a body that every step reads.
 @derive(Copy)

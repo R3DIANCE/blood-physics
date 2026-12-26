@@ -98,6 +98,8 @@ const FIXED_ROTATION: u32 = 1
 const BULLET: u32 = 2
 const NO_SLEEP: u32 = 4
 const OWN_MASS: u32 = 8
+/// The last step stopped it at something before its way was over.
+const STOPPED: u32 = 16
 
 /// The part of a body that every step reads.
 @derive(Copy)

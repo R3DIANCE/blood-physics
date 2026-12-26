@@ -888,3 +888,38 @@ test "a box sleeps although one that has left it still moves" {
     run(mut w, 120)
     assert !view(w, a).is_awake && view(w, b).is_awake && w.counts().islands == 2
 }
+
+/// How many of 100 needles shot tip first at a thin wall end up behind it.
+fn needles_behind(seed: u64) -> u64 {
+    let d = Dice { state: seed + 91 }
+    let w = World.new(WorldDef { gravity: math.Vec3.ZERO })
+    let wall = put(mut w, .Static, 0.0, 0.0, 0.0)
+    let _ = add(mut w, wall, box(0.05, 15.0, 15.0), ShapeDef {})
+    let ids: Vec<physics.BodyId> = []
+    for k in 0..100u64 {
+        let long = d.in(0.3, 4.0)
+        let thick = d.in(0.04, 0.2)
+        // The body's origin is the centre of mass, a quarter of the way from the base to the tip.
+        let points = [
+            vec(0.75 * long, 0.0, 0.0), vec(-0.25 * long, thick, thick), vec(-0.25 * long, thick, -thick), vec(-0.25 * long, -thick, thick), vec(-0.25 * long, -thick, -thick),
+        ]
+        let r = try Hull.new(points)
+        if r is .Ok(h) {
+            let hull = (try w.add_hull(h)).ok() ?? HullId.NONE
+            let b = put(mut w, .Dynamic, -d.in(5.0, 25.0), 2.5 * (k % 10).to_f32() - 11.0, 2.5 * (k / 10).to_f32() - 11.0)
+            let _ = add(mut w, b, .Hull(hull), ShapeDef {})
+            assert w.set_velocity(b, vec(d.in(20.0, 390.0), 0.0, 0.0), math.Vec3.ZERO)
+            ids.push(b)
+        } else { assert false }
+    }
+    run(mut w, 90)
+    let behind: u64 = 0
+    // One that spun off along the wall and flew around it has not gone through.
+    for b in ids {
+        let p = view(w, b).pose.p
+        if p.x > 0.0 && p.y.abs() < 15.0 && p.z.abs() < 15.0 { behind += 1 }
+    }
+    behind
+}
+
+test "needles do not pass through a thin wall" (seed: u64) { assert needles_behind(seed) == 0 }

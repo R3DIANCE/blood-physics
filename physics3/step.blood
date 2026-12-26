@@ -215,7 +215,8 @@ fn World.renew(w: World, mut c: Contact, e: u32, mut cuts: Cuts) -> u64 {
         // The turn of B against A since then; twice the sine of half the angle.
         let t = between(between(c.qa, c.qb), at.q)
         let far = norm(at.p.minus(c.apart)) + 2.0 * most * (t.x * t.x + t.y * t.y + t.z * t.z).sqrt()
-        let limit = if was { physics.RECYCLE } else { physics.SPECULATIVE }
+        // A body that was stopped right at a surface needs its contact now, not after 2 cm more.
+        let limit = if was { physics.RECYCLE } else if ((w.bodies[na].flags | w.bodies[nb].flags) & STOPPED) != 0 { 0.0 } else { physics.SPECULATIVE }
         // On a mesh all patches are renewed together.
         let holds = if is_patch { w.grounds[c.patch >> 2].fresh != w.count } else { ca * ca > RECYCLE_COS && cb * cb > RECYCLE_COS && far < limit }
         if holds {
@@ -634,6 +635,7 @@ fn World.settle_body(w: World, mut b: Body, i: u32, solved: State, dt: f32, max_
     } else {
         b.sleep_time += dt
     }
+    b.flags = b.flags & ~STOPPED
     b.c0 = b.center
     b.q0 = b.pose.q
     if is_moving { .Moving } else { .Resting }
@@ -769,7 +771,9 @@ fn World.swept(w: World, mut b: Body, i: u32, dt: f32, trees: u64, mut found: Ve
             }
         }
     }
+    b.flags = b.flags & ~STOPPED
     if first < 1.0 {
+        b.flags = b.flags | STOPPED
         let at = sweep.pose_at(first)
         b.pose = Pose { p: at.p.plus(base), q: at.q }
         b.center = mix(sweep.c0, sweep.c1, first).plus(base)

@@ -3,7 +3,7 @@
 /// settings. `physics2` and `physics3` are built on it; you rarely add it yourself.
 Package {
     name: "physics"
-    version: "0.4.1"
+    version: "0.4.2"
     caps: []
     deps: [Dep { name: "math", source: .Blood }]
     batches: [
