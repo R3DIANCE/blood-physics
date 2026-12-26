@@ -17,7 +17,7 @@ that he neither made nor endorses.
 
 | 2D | 3D |
 |---|---|
-| `blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.3.0 --path physics3` |
+| `blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path physics3` |
 
 and beside either of them
 
@@ -131,7 +131,11 @@ catch bodies that pass through them within one step.
 - **No allocation** in a step once the world has reached its working size. `step_with` allocates a few
   small lists each time to hand out the work.
 - **CPU:** Blood builds for x86-64 with AVX2 unless told otherwise. For older processors
-  (`BLOOD_CPU=x86-64`) the results are the same and a step takes OLDCOST.
+  (`BLOOD_CPU=x86-64`) the results are the same and most steps take about a tenth longer, some up to a
+  third. Up to 0.3.0 they took up to 10 times as long.
+- **2D ground** is best a chain. Single segments are solid from both sides, so where two of them form a
+  narrow valley a small shape can still be squeezed through: in one test 1 of 30,000 that were shot at
+  them.
 
 ## Speed
 
@@ -140,15 +144,17 @@ i7-14700KF:
 
 | | physics2 | Box2D 3.2.0 | physics3 | Box3D 0.1.0 |
 |---|---|---|---|---|
-| one pyramid: 5,050 boxes in 2D, 4,095 in 3D | 1.8 ms | 1.5 ms | 3.4 ms | 7.4 ms |
-| the same on 8 threads | 0.77 ms | 0.42 ms | 1.0 ms | 1.7 ms |
-| 5,000 shapes rain into a bin | 1.6 ms | 1.2 ms | 7.3 ms | 13.0 ms |
-| the same on 8 threads | 0.86 ms | 0.52 ms | 2.0 ms | 2.8 ms |
-| 5,000 shapes on hills of 80,000 triangles | | | 8.0 ms | 15.7 ms |
-| the same on 8 threads | | | 2.8 ms | 2.9 ms |
-| 10,000 bodies in a net of joints | 5.1 ms | 4.0 ms | 9.0 ms | 10.5 ms |
-| the same on 8 threads | 1.5 ms | 0.91 ms | 2.0 ms | 2.2 ms |
-| one ray through 10,000 shapes | 0.5 µs | 0.6 µs | 1.4 µs | 1.7 µs |
+| one pyramid: 5,050 boxes in 2D, 4,095 in 3D | 1.8 ms | 1.4 ms | 3.6 ms | 7.3 ms |
+| the same on 8 threads | 0.64 ms | 0.41 ms | 1.0 ms | 1.6 ms |
+| 5,000 shapes rain into a bin | 1.4 ms | 1.1 ms | 8.5 ms | 13.5 ms |
+| the same on 8 threads | 0.66 ms | 0.46 ms | 2.1 ms | 3.2 ms |
+| 5,000 shapes on hills of 80,000 triangles | | | 8.7 ms | 18.0 ms |
+| the same on 8 threads | | | 2.1 ms | 2.8 ms |
+| 10,000 bodies in a net of joints | 5.2 ms | 4.2 ms | 8.9 ms | 10.9 ms |
+| the same on 8 threads | 1.4 ms | 0.82 ms | 2.2 ms | 2.0 ms |
+| one ray through 10,000 shapes | 0.5 µs | 0.6 µs | 1.5 µs | 1.7 µs |
+
+Other programs kept the PC busy meanwhile, so differences below about 10 % mean nothing.
 
 So the 3D package is faster than Box3D, mainly because it solves eight contacts at a time with AVX2
 where Box3D solves four with SSE2, and the 2D package is slower than Box2D. Both originals gain more
