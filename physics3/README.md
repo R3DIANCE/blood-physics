@@ -8,8 +8,8 @@ the full description, the measurements and the 2D package. Based on
 ![Shapes tumble down stairs while a ball on a chain swings through a wall](https://raw.githubusercontent.com/R3DIANCE/blood-physics/main/docs/3d.gif)
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.1.0 --path physics3
-blood pkg add github:R3DIANCE/blood-physics@v0.1.0 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path physics3
+blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path core --name physics
 blood pkg add math
 ```
 

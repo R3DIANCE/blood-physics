@@ -17,12 +17,12 @@ that he neither made nor endorses.
 
 | 2D | 3D |
 |---|---|
-| `blood pkg add github:R3DIANCE/blood-physics@v0.1.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.1.0 --path physics3` |
+| `blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path physics3` |
 
 and beside either of them
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.1.0 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.2.0 --path core --name physics
 blood pkg add math
 ```
 
@@ -54,6 +54,35 @@ fn main() needs { std.sys.Stdio } fails { physics.Refused, std.sys.IoError } {
 More programs, all of them run by CI: [2D](physics2/README.md), [3D](physics3/README.md), and
 [bodies beside the components of blood-ecs](examples/ecs/main.blood).
 
+## Several threads
+
+`step_with` does the work of `step` on a pool of threads, with the same result to the last bit.
+Whoever calls it provides the pool, and the `package.blood` of the program needs the capability
+`.Scheduler`; the packages themselves ask for none.
+
+```blood
+fn main() needs { std.sys.Stdio } fails { physics.Refused, std.sys.IoError } {
+    let w = physics2.World.new(physics2.WorldDef {})
+    let ground = w.add_body(physics2.BodyDef { kind: .Static })?
+    let _ = w.add_shape(ground, physics2.segment(math.Vec2 { x: -50.0, y: 0.0 }, math.Vec2 { x: 50.0, y: 0.0 }), physics2.ShapeDef {})?
+    for i in 0..1000u64 {
+        let p = math.Vec2 { x: (i % 40).to_f32() - 20.0, y: 1.0 + (i / 40).to_f32() }
+        let b = w.add_body(physics2.BodyDef { pose: physics2.Pose { p: p } })?
+        let _ = w.add_shape(b, physics2.box(0.4, 0.4), physics2.ShapeDef {})?
+    }
+    provide { std.tasks.PoolTasks } {
+        // At most this many threads. Keep the crew: it holds the lists they work with.
+        let crew = physics2.Crew.new(8)
+        for _ in 0..120u64 { let _ = w.step_with(mut crew, 1.0 / 60.0) }
+    }
+    std.sys.Stdio.write_out("${w.counts().touching} pairs touch\n")?
+}
+```
+
+It pays from about 1,000 awake bodies on in 2D and 500 in 3D. A step with less work, counted against
+`Crew.least`, stays on one thread by itself. Threads that wait spin for up to a millisecond, so give
+it fewer threads than the PC has cores if other work runs beside it.
+
 ## What it does
 
 | | physics2 | physics3 |
@@ -69,11 +98,12 @@ More programs, all of them run by CI: [2D](physics2/README.md), [3D](physics3/RE
 | Questions | ray cast (first or all), shape cast, overlap with a shape, a box or a point, contacts of a body with their impulses | the same |
 | Filters | category and mask bits, groups; joined bodies do not collide unless asked to | the same |
 | Sleep | by island | by island |
+| Threads | up to 64, any number gives the same bits | the same |
 | Debug drawing | you give a `Pen` that draws lines and circles | the same |
 
-**Not there yet:** triangle meshes, height fields, wheel joint, character mover, several threads,
-recording and replay, snapshots. In 3D the ground is therefore made of boxes and hulls. Sensors do
-not catch bodies that pass through them within one step.
+**Not there yet:** triangle meshes, height fields, wheel joint, character mover, recording and
+replay, snapshots. In 3D the ground is therefore made of boxes and hulls. Sensors do not catch bodies
+that pass through them within one step.
 
 ## Good to know
 
@@ -87,29 +117,34 @@ not catch bodies that pass through them within one step.
   gets coarse long before that, about 1 mm at 10 km.
 - **`tag`** on bodies, shapes and joints is a `u64` of yours, for example an entity.
 - **Deterministic:** the same calls give the same bits, in dev and release builds, on Windows and
-  Linux. `World.fingerprint` turns the state into one number to compare. A test holds fixed worlds
-  against numbers written down once. It was tested on x86-64 only. Creating things in another order
-  is another world.
-- **No allocation** in a step once the world has reached its working size.
+  Linux, on one thread or many. `World.fingerprint` turns the state into one number to compare. A
+  test holds fixed worlds against numbers written down once. It was tested on x86-64 only. Creating
+  things in another order is another world.
+- **No allocation** in a step once the world has reached its working size. `step_with` allocates a few
+  small lists each time to hand out the work.
 - **CPU:** Blood builds for x86-64 with AVX2 unless told otherwise. For older processors
   (`BLOOD_CPU=x86-64`) the results stay the same, but fused multiply-adds become function calls and a
   step can take 10 times as long.
 
 ## Speed
 
-One thread, the same scenes, time step and substeps as the originals, on an i7-14700KF:
+The same scenes, time step and substeps as the originals, one thread unless stated, on an
+i7-14700KF:
 
 | | physics2 | Box2D 3.2.0 | physics3 | Box3D 0.1.0 |
 |---|---|---|---|---|
-| one pyramid: 5,050 boxes in 2D, 4,095 in 3D | 1.9 ms | 1.4 ms | 3.5 ms | 6.8 ms |
-| 5,000 shapes rain into a bin | 1.6 ms | 1.1 ms | 7.6 ms | 12.4 ms |
-| 10,000 bodies in a net of joints | 5.0 ms | 3.5 ms | 14.4 ms | 10.7 ms |
-| one ray through 10,000 shapes | 0.8 µs | 0.6 µs | 1.4 µs | 1.7 µs |
+| one pyramid: 5,050 boxes in 2D, 4,095 in 3D | 1.9 ms | 1.4 ms | 3.3 ms | 6.9 ms |
+| the same on 8 threads | 0.73 ms | 0.40 ms | 1.0 ms | 1.5 ms |
+| 5,000 shapes rain into a bin | 1.6 ms | 1.1 ms | 6.9 ms | 11.5 ms |
+| the same on 8 threads | 0.88 ms | 0.47 ms | 1.9 ms | 2.5 ms |
+| 10,000 bodies in a net of joints | 4.7 ms | 3.6 ms | 8.3 ms | 10.1 ms |
+| the same on 8 threads | 1.4 ms | 0.82 ms | 1.7 ms | 2.1 ms |
+| one ray through 10,000 shapes | 0.5 µs | 0.6 µs | 1.4 µs | 1.6 µs |
 
-So the 3D package is mostly faster than Box3D on one thread and the 2D package slower than Box2D.
-Both originals can use several threads, these cannot yet. A body with a box takes about 0.6 KB in 2D
-and 0.7 KB in 3D, a touching pair 0.4 and 0.8 KB. [BENCHMARKS.md](BENCHMARKS.md) has every scene, the
-spread, the conditions and what was tried.
+So the 3D package is faster than Box3D, mainly because it solves eight contacts at a time with AVX2
+where Box3D solves four with SSE2, and the 2D package is slower than Box2D. Both originals gain more
+from threads. A body with a box takes about 0.6 KB in 2D and 0.7 KB in 3D, a touching pair 0.4 and
+0.8 KB. [BENCHMARKS.md](BENCHMARKS.md) has every scene, the spread, the conditions and what was tried.
 
 ## Tests
 
@@ -119,6 +154,7 @@ spread, the conditions and what was tried.
   weight under a tower.
 - **Random worlds** in which bodies, shapes and joints come, go, jump and change, with everything
   that must hold checked after every step.
+- **Threads:** the same worlds on 1 to 40 threads, bit for bit.
 - Parts of the code were broken on purpose to see that a test notices.
 
 ```sh

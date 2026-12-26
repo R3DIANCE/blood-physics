@@ -26,6 +26,8 @@ jobs:
       # One test compares fixed worlds with the bits they had on Windows.
       - run: blood test
       - run: blood test --release
+      # Looks for data races while several threads step a world.
+      - run: blood test --tsan -k "threads"
       # The packages as other projects get them: added as dependencies, where stricter rules apply.
       - name: Check a project that adds this commit
         if: github.event_name == 'push'

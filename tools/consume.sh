@@ -18,7 +18,7 @@ program() {
 
 for p in physics2 physics3; do
   mkdir -p "$dir/$p" && cd "$dir/$p"
-  printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n    caps: [.Stdio]\n}\n' > package.blood
+  printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n    caps: [.Stdio, .Scheduler]\n}\n' > package.blood
   echo 'fn main() {}' > main.blood
   "$blood" pkg add "$repo" --rev="$sha" --path="$p"
   "$blood" pkg add "$repo" --rev="$sha" --path=core --name=physics
