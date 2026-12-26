@@ -42,9 +42,9 @@ fn Shape.outline(s: Shape) -> Outline {
 @inline
 fn support(o: Outline, d: math.Vec2) -> u32 {
     let best: u32 = 0
-    let value = o.points[0].dot(d)
+    let value = o.points[0].dotted(d)
     for i in 1..o.count {
-        let v = o.points[i].dot(d)
+        let v = o.points[i].dotted(d)
         if v > value {
             best = i
             value = v
@@ -71,21 +71,21 @@ struct Simplex { v: [Corner; 3], n: u32 }
 fn Simplex.solve(mut s: Simplex) -> math.Vec2 {
     if s.n == 1 {
         s.v[0].share = 1.0
-        return s.v[0].w.neg()
+        return s.v[0].w.negated()
     }
     if s.n == 2 { return s.solve_pair(0, 1) }
     let w1 = s.v[0].w
     let w2 = s.v[1].w
     let w3 = s.v[2].w
-    let e12 = w2.sub(w1)
-    let e13 = w3.sub(w1)
-    let e23 = w3.sub(w2)
-    let d12_1 = w2.dot(e12)
-    let d12_2 = -w1.dot(e12)
-    let d13_1 = w3.dot(e13)
-    let d13_2 = -w1.dot(e13)
-    let d23_1 = w3.dot(e23)
-    let d23_2 = -w2.dot(e23)
+    let e12 = w2.minus(w1)
+    let e13 = w3.minus(w1)
+    let e23 = w3.minus(w2)
+    let d12_1 = w2.dotted(e12)
+    let d12_2 = -w1.dotted(e12)
+    let d13_1 = w3.dotted(e13)
+    let d13_2 = -w1.dotted(e13)
+    let d23_1 = w3.dotted(e23)
+    let d23_2 = -w2.dotted(e23)
     let n = cross(e12, e13)
     let a1 = n * cross(w2, w3)
     let a2 = n * cross(w3, w1)
@@ -108,16 +108,16 @@ fn Simplex.keep(mut s: Simplex, i: u64) -> math.Vec2 {
     s.v[0] = s.v[i]
     s.v[0].share = 1.0
     s.n = 1
-    s.v[0].w.neg()
+    s.v[0].w.negated()
 }
 
 fn Simplex.solve_pair(mut s: Simplex, i: u64, j: u64) -> math.Vec2 {
     let w1 = s.v[i].w
     let w2 = s.v[j].w
-    let e = w2.sub(w1)
-    let to2 = -w1.dot(e)
+    let e = w2.minus(w1)
+    let to2 = -w1.dotted(e)
     if to2 <= 0.0 { return s.keep(i) }
-    let to1 = w2.dot(e)
+    let to1 = w2.dotted(e)
     if to1 <= 0.0 { return s.keep(j) }
     let k = 1.0 / (to1 + to2)
     let a = s.v[i]
@@ -127,7 +127,7 @@ fn Simplex.solve_pair(mut s: Simplex, i: u64, j: u64) -> math.Vec2 {
     s.v[0] = a
     s.v[1] = b
     s.n = 2
-    spin(cross(w1.add(w2), e), e)
+    spin(cross(w1.plus(w2), e), e)
 }
 
 /// How far two outlines are apart, in the frame of the first. The radii are not taken off.
@@ -148,27 +148,27 @@ struct Gap {
 fn distance(a: Outline, b_local: Outline, b_at: Pose) -> Gap {
     let b = b_local
     for i in 0..b.count { b.points[i] = b_at.apply(b_local.points[i]) }
-    let first = Corner { a: a.points[0], b: b.points[0], w: a.points[0].sub(b.points[0]) }
+    let first = Corner { a: a.points[0], b: b.points[0], w: a.points[0].minus(b.points[0]) }
     let s = Simplex { v: [first, Corner {}, Corner {}], n: 1 }
     let normal = math.Vec2.ZERO
     let overlaps = false
     for _ in 0..20u64 {
         let old = s
         let d = s.solve()
-        if s.n == 3 || d.dot(d) < 1.17549435e-35 {
+        if s.n == 3 || d.dotted(d) < 1.17549435e-35 {
             overlaps = true
             break
         }
         normal = d
         let ia = support(a, d)
-        let ib = support(b, d.neg())
+        let ib = support(b, d.negated())
         // A corner pair met before means no more progress.
         let is_known = false
         for i in 0..old.n {
             if old.v[i].ia == ia && old.v[i].ib == ib { is_known = true }
         }
         if is_known { break }
-        s.v[s.n] = Corner { a: a.points[ia], b: b.points[ib], w: a.points[ia].sub(b.points[ib]), ia: ia, ib: ib }
+        s.v[s.n] = Corner { a: a.points[ia], b: b.points[ib], w: a.points[ia].minus(b.points[ib]), ia: ia, ib: ib }
         s.n += 1
     }
     if s.n == 3 && !overlaps { let _ = s.solve() }
@@ -182,7 +182,7 @@ fn distance(a: Outline, b_local: Outline, b_at: Pose) -> Gap {
         }
     }
     if !overlaps && s.n < 3 {
-        g.distance = norm(g.b.sub(g.a))
+        g.distance = norm(g.b.minus(g.a))
         g.normal = unit(normal)
     }
     g
@@ -199,10 +199,10 @@ struct Sweep {
     q1: Rot = Rot {}
 }
 
-@inline
+@inline(always)
 fn Sweep.pose_at(s: Sweep, t: f32) -> Pose {
     let q = rot_mix(s.q0, s.q1, t)
-    Pose { p: mix(s.c0, s.c1, t).sub(q.apply(s.local)), q: q }
+    Pose { p: mix(s.c0, s.c1, t).minus(q.apply(s.local)), q: q }
 }
 
 /// The largest turn in radians within the sweep, a little more than the truth.
@@ -226,7 +226,7 @@ fn first_touch(a: Outline, sa: Sweep, b: Outline, sb: Sweep, limit: f32) -> Opti
     let target = physics.most(physics.SLOP, a.radius + b.radius - physics.SLOP)
     let tolerance = 0.25 * physics.SLOP
     let turning = sa.turn() * reach(a, sa.local) + sb.turn() * reach(b, sb.local)
-    let move_ = sb.c1.sub(sb.c0).sub(sa.c1.sub(sa.c0))
+    let move_ = sb.c1.minus(sb.c0).minus(sa.c1.minus(sa.c0))
     let t: f32 = 0.0
     for _ in 0..48u64 {
         let xa = sa.pose_at(t)
@@ -234,7 +234,7 @@ fn first_touch(a: Outline, sa: Sweep, b: Outline, sb: Sweep, limit: f32) -> Opti
         if g.distance <= 0.0 { return .Some(if t == 0.0 { 0.0 } else { t }) }
         if g.distance <= target + tolerance { return .Some(t) }
         // How fast the gap can close along the present normal.
-        let speed = turning - move_.dot(xa.q.apply(g.normal))
+        let speed = turning - move_.dotted(xa.q.apply(g.normal))
         if speed <= 0.0 { return .None }
         t += (g.distance - target) / speed
         if t >= limit { return .None }
@@ -256,7 +256,7 @@ fn cast_outline(a: Outline, b: Outline, b_at: Pose, way: math.Vec2, limit: f32) 
     for _ in 0..48u64 {
         let g = distance(a, b, Pose { p: along(b_at.p, t, way), q: b_at.q })
         if g.distance <= a.radius + b.radius { return .Some(CastHit { fraction: t, normal: math.Vec2.ZERO, point: g.a }) }
-        let speed = -way.dot(g.normal)
+        let speed = -way.dotted(g.normal)
         // Along the surface or away from it.
         if speed <= 0.0 { return .None }
         if g.distance <= target + tolerance {

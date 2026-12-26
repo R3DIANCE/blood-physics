@@ -125,7 +125,7 @@ struct Moving {
     wb: f32
 }
 
-@inline
+@inline(always)
 fn Moving.push(mut m: Moving, s: Fix, p: math.Vec2, la: f32, lb: f32) {
     m.va = along(m.va, -s.ma.mass, p)
     m.wa -= s.ma.inertia * la
@@ -147,11 +147,11 @@ struct Arms {
     m22: f32
 }
 
-@inline
+@inline(always)
 fn Fix.arms(s: Fix, a: State, b: State) -> Arms {
     let ra = a.dq.apply(s.fa.p)
     let rb = b.dq.apply(s.fb.p)
-    let d = b.dp.sub(a.dp).add(rb.sub(ra)).add(s.apart)
+    let d = b.dp.minus(a.dp).plus(rb.minus(ra)).plus(s.apart)
     let ia = s.ma.inertia
     let ib = s.mb.inertia
     let sum = s.ma.mass + s.mb.mass
@@ -167,7 +167,7 @@ fn Fix.arms(s: Fix, a: State, b: State) -> Arms {
 fn Load.total(j: Load, kind: JointKind, k: Arms) -> (math.Vec2, f32, f32) {
     match kind {
         .Distance => {
-            let p = unit(k.d).scale(j.linear.x + j.low - j.high + j.motor)
+            let p = unit(k.d).times(j.linear.x + j.low - j.high + j.motor)
             (p, cross(k.ra, p), cross(k.rb, p))
         }
         .Hinge => {
@@ -176,13 +176,13 @@ fn Load.total(j: Load, kind: JointKind, k: Arms) -> (math.Vec2, f32, f32) {
         }
         .Slider => {
             let axis = k.qa.apply(vec(1.0, 0.0))
-            let p = axis.scale(j.spring + j.motor + j.low - j.high).add(left_of(axis).scale(j.linear.x))
+            let p = axis.times(j.spring + j.motor + j.low - j.high).plus(left_of(axis).times(j.linear.x))
             // The force acts at the anchor of B.
-            (p, cross(k.ra.add(k.d), p) + j.angular, cross(k.rb, p) + j.angular)
+            (p, cross(k.ra.plus(k.d), p) + j.angular, cross(k.rb, p) + j.angular)
         }
         .Weld => (j.linear, cross(k.ra, j.linear) + j.angular, cross(k.rb, j.linear) + j.angular)
         .Motor => {
-            let p = j.linear.add(j.drive)
+            let p = j.linear.plus(j.drive)
             let turn = j.angular + j.motor
             (p, cross(k.ra, p) + turn, cross(k.rb, p) + turn)
         }
@@ -190,7 +190,7 @@ fn Load.total(j: Load, kind: JointKind, k: Arms) -> (math.Vec2, f32, f32) {
 }
 
 /// One side of a limit: how far there is to go, and the closing speed. Returns the new impulse.
-@inline
+@inline(always)
 fn limit(old: f32, room: f32, speed: f32, mass: f32, soft: physics.Soft, use_bias: bool, inv_h: f32) -> f32 {
     let bias: f32 = 0.0
     let m: f32 = 1.0
@@ -205,11 +205,11 @@ fn limit(old: f32, room: f32, speed: f32, mass: f32, soft: physics.Soft, use_bia
     physics.most(old - m * mass * (speed + bias) - k * old, 0.0)
 }
 
-@inline
+@inline(always)
 fn over(k: f32) -> f32 { if k > 0.0 { 1.0 / k } else { 0.0 } }
 
 /// Solves `[k11 k12; k12 k22] x = b`.
-@inline
+@inline(always)
 fn solve2(k11: f32, k12: f32, k22: f32, b: math.Vec2) -> math.Vec2 {
     let det = k11 * k22 - k12 * k12
     let d = if det != 0.0 { 1.0 / det } else { det }
@@ -217,14 +217,14 @@ fn solve2(k11: f32, k12: f32, k22: f32, b: math.Vec2) -> math.Vec2 {
 }
 
 /// Keeps the anchors together.
-@inline
+@inline(always)
 fn solve_point(mut m: Moving, s: Fix, k: Arms, old: math.Vec2, soft: physics.Soft, use_bias: bool) -> math.Vec2 {
-    let cdot = m.vb.add(spin(m.wb, k.rb)).sub(m.va.add(spin(m.wa, k.ra)))
+    let cdot = m.vb.plus(spin(m.wb, k.rb)).minus(m.va.plus(spin(m.wa, k.ra)))
     let c = if use_bias { along(cdot, soft.bias, k.d) } else { cdot }
     let x = vec(k.m11 * c.x + k.m12 * c.y, k.m12 * c.x + k.m22 * c.y)
-    let p = if use_bias { x.scale(-soft.mass).sub(old.scale(soft.impulse)) } else { x.neg() }
+    let p = if use_bias { x.times(-soft.mass).minus(old.times(soft.impulse)) } else { x.negated() }
     m.push(s, p, cross(k.ra, p), cross(k.rb, p))
-    old.add(p)
+    old.plus(p)
 }
 
 fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32, inv_h: f32, use_bias: bool) {
@@ -240,39 +240,39 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
             let mass = over(s.ma.mass + s.mb.mass + ia * ca * ca + ib * cb * cb)
             if !s.is_plain {
                 if def.spring is .Some(spring) {
-                    let speed = m.vb.sub(m.va).dot(u) + cb * m.wb - ca * m.wa
+                    let speed = m.vb.minus(m.va).dotted(u) + cb * m.wb - ca * m.wa
                     let d = -s.spring.mass * mass * (speed + s.spring.bias * (length - def.length)) - s.spring.impulse * j.linear.x
                     j.linear.x += d
-                    m.push(s, u.scale(d), ca * d, cb * d)
+                    m.push(s, u.times(d), ca * d, cb * d)
                 }
                 if def.motor is .Some(motor) {
-                    let speed = m.vb.sub(m.va).dot(u) + cb * m.wb - ca * m.wa
+                    let speed = m.vb.minus(m.va).dotted(u) + cb * m.wb - ca * m.wa
                     let new = physics.within(j.motor + mass * (motor.speed - speed), -h * motor.max, h * motor.max)
                     let d = new - j.motor
                     j.motor = new
-                    m.push(s, u.scale(d), ca * d, cb * d)
+                    m.push(s, u.times(d), ca * d, cb * d)
                 }
                 if def.limits is .Some(limits) {
-                    let speed = m.vb.sub(m.va).dot(u) + cb * m.wb - ca * m.wa
+                    let speed = m.vb.minus(m.va).dotted(u) + cb * m.wb - ca * m.wa
                     let new = limit(j.low, length - limits.low, speed, mass, s.soft, use_bias, inv_h)
                     let d = new - j.low
                     j.low = new
-                    m.push(s, u.scale(d), ca * d, cb * d)
-                    let back = -(m.vb.sub(m.va).dot(u) + cb * m.wb - ca * m.wa)
+                    m.push(s, u.times(d), ca * d, cb * d)
+                    let back = -(m.vb.minus(m.va).dotted(u) + cb * m.wb - ca * m.wa)
                     let new_high = limit(j.high, limits.high - length, back, mass, s.soft, use_bias, inv_h)
                     let e = j.high - new_high
                     j.high = new_high
-                    m.push(s, u.scale(e), ca * e, cb * e)
+                    m.push(s, u.times(e), ca * e, cb * e)
                 }
             } else {
-                let speed = m.vb.sub(m.va).dot(u) + cb * m.wb - ca * m.wa
+                let speed = m.vb.minus(m.va).dotted(u) + cb * m.wb - ca * m.wa
                 let d = if use_bias {
                     -s.soft.mass * mass * (speed + s.soft.bias * (length - def.length)) - s.soft.impulse * j.linear.x
                 } else {
                     -mass * speed
                 }
                 j.linear.x += d
-                m.push(s, u.scale(d), ca * d, cb * d)
+                m.push(s, u.times(d), ca * d, cb * d)
             }
         }
         .Hinge => {
@@ -283,40 +283,40 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
         }
         .Slider => {
             let axis = k.qa.apply(vec(1.0, 0.0))
-            let arm = k.ra.add(k.d)
+            let arm = k.ra.plus(k.d)
             let a1 = cross(arm, axis)
             let a2 = cross(k.rb, axis)
             let mass = over(s.ma.mass + s.mb.mass + ia * a1 * a1 + ib * a2 * a2)
-            let place = axis.dot(k.d)
+            let place = axis.dotted(k.d)
             if def.spring is .Some(spring) {
-                let speed = axis.dot(m.vb.sub(m.va)) + a2 * m.wb - a1 * m.wa
+                let speed = axis.dotted(m.vb.minus(m.va)) + a2 * m.wb - a1 * m.wa
                 let d = -s.spring.mass * mass * (speed + s.spring.bias * (place - spring.target)) - s.spring.impulse * j.spring
                 j.spring += d
-                m.push(s, axis.scale(d), d * a1, d * a2)
+                m.push(s, axis.times(d), d * a1, d * a2)
             }
             if def.motor is .Some(motor) {
-                let speed = axis.dot(m.vb.sub(m.va)) + a2 * m.wb - a1 * m.wa
+                let speed = axis.dotted(m.vb.minus(m.va)) + a2 * m.wb - a1 * m.wa
                 let new = physics.within(j.motor + mass * (motor.speed - speed), -h * motor.max, h * motor.max)
                 let d = new - j.motor
                 j.motor = new
-                m.push(s, axis.scale(d), d * a1, d * a2)
+                m.push(s, axis.times(d), d * a1, d * a2)
             }
             if def.limits is .Some(limits) {
                 let near = 0.25 * (limits.high - limits.low)
                 let low: f32 = 0.0
                 if place - limits.low < near {
-                    let speed = axis.dot(m.vb.sub(m.va)) + a2 * m.wb - a1 * m.wa
+                    let speed = axis.dotted(m.vb.minus(m.va)) + a2 * m.wb - a1 * m.wa
                     low = limit(j.low, physics.least(place - limits.low, 1.0), speed, mass, s.soft, use_bias, inv_h)
                     let d = low - j.low
-                    m.push(s, axis.scale(d), d * a1, d * a2)
+                    m.push(s, axis.times(d), d * a1, d * a2)
                 }
                 j.low = low
                 let high: f32 = 0.0
                 if limits.high - place < near {
-                    let speed = -(axis.dot(m.vb.sub(m.va)) + a2 * m.wb - a1 * m.wa)
+                    let speed = -(axis.dotted(m.vb.minus(m.va)) + a2 * m.wb - a1 * m.wa)
                     high = limit(j.high, physics.least(limits.high - place, 1.0), speed, mass, s.soft, use_bias, inv_h)
                     let d = j.high - high
-                    m.push(s, axis.scale(d), d * a1, d * a2)
+                    m.push(s, axis.times(d), d * a1, d * a2)
                 }
                 j.high = high
             }
@@ -324,16 +324,16 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
             let side = left_of(axis)
             let s1 = cross(arm, side)
             let s2 = cross(k.rb, side)
-            let c = vec(side.dot(m.vb.sub(m.va)) + s2 * m.wb - s1 * m.wa, m.wb - m.wa)
-            if use_bias { c = along(c, s.soft.bias, vec(side.dot(k.d), k.qa.to(k.qb).angle())) }
+            let c = vec(side.dotted(m.vb.minus(m.va)) + s2 * m.wb - s1 * m.wa, m.wb - m.wa)
+            if use_bias { c = along(c, s.soft.bias, vec(side.dotted(k.d), k.qa.to(k.qb).angle())) }
             let k22 = ia + ib
             let x = solve2(
                 s.ma.mass + s.mb.mass + ia * s1 * s1 + ib * s2 * s2, ia * s1 + ib * s2, if k22 == 0.0 { 1.0 } else { k22 }, c)
             let old = vec(j.linear.x, j.angular)
-            let p = if use_bias { x.scale(-s.soft.mass).sub(old.scale(s.soft.impulse)) } else { x.neg() }
+            let p = if use_bias { x.times(-s.soft.mass).minus(old.times(s.soft.impulse)) } else { x.negated() }
             j.linear.x += p.x
             j.angular += p.y
-            m.push(s, side.scale(p.x), p.x * s1 + p.y, p.x * s2 + p.y)
+            m.push(s, side.times(p.x), p.x * s1 + p.y, p.x * s2 + p.y)
         }
         .Weld => {
             let is_soft = s.has_spring
@@ -360,7 +360,7 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
                 let before = m
                 let p = capped(solve_point(mut m, s, k, j.linear, s.spring, true), most_push)
                 m = before
-                let e = p.sub(j.linear)
+                let e = p.minus(j.linear)
                 j.linear = p
                 m.push(s, e, cross(k.ra, e), cross(k.rb, e))
             } else {
@@ -372,9 +372,9 @@ fn Load.solve(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, h: f32
                 if most_push > 0.0 {
                     // Aim at the wanted velocity by asking for none in a frame that moves with it.
                     let wanted = k.qa.apply(def.velocity)
-                    let shifted = Moving { va: m.va.add(wanted), wa: m.wa, vb: m.vb, wb: m.wb }
+                    let shifted = Moving { va: m.va.plus(wanted), wa: m.wa, vb: m.vb, wb: m.wb }
                     let p = capped(solve_point(mut shifted, s, k, j.drive, s.soft, false), most_push)
-                    let e = p.sub(j.drive)
+                    let e = p.minus(j.drive)
                     j.drive = p
                     m.push(s, e, cross(k.ra, e), cross(k.rb, e))
                 }
@@ -417,83 +417,91 @@ fn Load.turn(mut j: Load, def: JointDef, s: Fix, mut m: Moving, k: Arms, mass: f
     m.push(s, math.Vec2.ZERO, push, push)
 }
 
-@inline
+@inline(always)
 fn capped(p: math.Vec2, most: f32) -> math.Vec2 {
     let n = norm(p)
-    if n > most { p.scale(most / n) } else { p }
+    if n > most { p.times(most / n) } else { p }
 }
 
-/// Gets the active joints ready for the substeps.
+/// A joint ready for the substeps.
+fn World.joint_step(w: World, e: u32, h: f32, inv_h: f32) -> JointStep {
+    let na = w.net.joints[e].a
+    let nb = w.net.joints[e].b
+    let d = w.joints[e].def
+    let spring = if d.spring is .Some(s) { physics.Soft.new(s.hertz, s.damping, h) } else { physics.Soft {} }
+    let fix = Fix {
+        kind: d.kind, is_plain: d.spring is .None && d.motor is .None && d.limits is .None, has_spring: !(d.spring is .None),
+        ma: w.bodies[na].inv, mb: w.bodies[nb].inv,
+        fa: Pose { p: w.bodies[na].pose.q.apply(d.at_a.p.minus(w.bodies[na].local)), q: w.bodies[na].pose.q.mul(d.at_a.q) },
+        fb: Pose { p: w.bodies[nb].pose.q.apply(d.at_b.p.minus(w.bodies[nb].local)), q: w.bodies[nb].pose.q.mul(d.at_b.q) },
+        apart: w.bodies[nb].center.minus(w.bodies[na].center),
+        soft: physics.Soft.new(physics.least(d.hertz, 0.25 * inv_h), d.damping, h), spring: spring,
+    }
+    JointStep { joint: e, a: w.state_index(na), b: w.state_index(nb), load: w.joints[e].load, arms: fix.arms(State {}, State {}), fix: fix }
+}
+
+/// Gets the active joints ready, colour by colour and the overflow first.
 fn World.prepare_joints(mut w: World, h: f32, inv_h: f32) {
     w.joint_steps.clear()
-    for k in 0..w.net.active_joints.len() {
-        let e = w.net.active_joints[k]
-        let na = w.net.joints[e].a
-        let nb = w.net.joints[e].b
-        let d = w.joints[e].def
-        let spring = if d.spring is .Some(s) { physics.Soft.new(s.hertz, s.damping, h) } else { physics.Soft {} }
-        let fix = Fix {
-            kind: d.kind, is_plain: d.spring is .None && d.motor is .None && d.limits is .None, has_spring: !(d.spring is .None),
-            ma: w.bodies[na].inv, mb: w.bodies[nb].inv,
-            fa: Pose { p: w.bodies[na].pose.q.apply(d.at_a.p.sub(w.bodies[na].local)), q: w.bodies[na].pose.q.mul(d.at_a.q) },
-            fb: Pose { p: w.bodies[nb].pose.q.apply(d.at_b.p.sub(w.bodies[nb].local)), q: w.bodies[nb].pose.q.mul(d.at_b.q) },
-            apart: w.bodies[nb].center.sub(w.bodies[na].center),
-            soft: physics.Soft.new(physics.least(d.hertz, 0.25 * inv_h), d.damping, h), spring: spring,
-        }
-        w.joint_steps.push(JointStep {
-            joint: e, a: w.state_index(na), b: w.state_index(nb), load: w.joints[e].load, arms: fix.arms(State {}, State {}), fix: fix,
-        })
+    for c in 0..physics.COLORS + 1 {
+        let color = physics.Net.color_at(c)
+        for k in 0..w.net.joint_colors[color].len() { w.joint_steps.push(w.joint_step(w.net.joint_colors[color][k], h, inv_h)) }
     }
 }
 
 /// The place of a body among the states: 0 when it does not move.
-@inline
+@inline(always)
 fn World.state_index(w: World, body: u32) -> u32 {
     let at = w.net.nodes[body].awake
     if at == physics.NONE { 0 } else { at + 1 }
 }
 
-fn warm_joints(steps: Vec<JointStep>, mut st: Vec<Slot>) {
+fn warm_joints<F: physics.Field>(steps: [JointStep], on: F, mut st: [[f32; 8]]) {
     for i in 0..steps.len() {
-        let a = steps[i].a
-        let b = steps[i].b
+        let a = steps[i].a.to_u64()
+        let b = steps[i].b.to_u64()
         let (p, la, lb) = steps[i].load.total(steps[i].fix.kind, steps[i].arms)
-        let m = Moving { va: st[a].v(), wa: st[a].w(), vb: st[b].v(), wb: st[b].w() }
+        let sa = open(on, st, a)
+        let sb = open(on, st, b)
+        let m = Moving { va: sa.v, wa: sa.w, vb: sb.v, wb: sb.w }
         m.push(steps[i].fix, p, la, lb)
-        keep(mut st, a, b, m)
+        keep(on, mut st, a, b, sa, sb, m)
     }
 }
 
 /// Writes velocities back. Bodies without mass kept theirs; body 0 stays at rest.
-@inline
-fn keep(mut st: Vec<Slot>, a: u32, b: u32, m: Moving) {
-    st[a].set_speed(m.va, m.wa)
-    st[b].set_speed(m.vb, m.wb)
+@inline(always)
+fn keep<F: physics.Field>(on: F, mut st: [[f32; 8]], a: u64, b: u64, sa: State, sb: State, m: Moving) {
+    on.set_row4(mut st, a, physics.load(State { v: m.va, w: m.wa, dp: sa.dp, dq: sa.dq }.numbers()))
+    on.set_row4(mut st, b, physics.load(State { v: m.vb, w: m.wb, dp: sb.dp, dq: sb.dq }.numbers()))
 }
 
-fn solve_joints(js: Vec<Joint>, mut steps: Vec<JointStep>, mut st: Vec<Slot>, h: f32, inv_h: f32, use_bias: bool) {
+fn solve_joints<F: physics.Field>(js: Vec<Joint>, mut steps: [JointStep], on: F, mut st: [[f32; 8]], h: f32, inv_h: f32, use_bias: bool) {
     for i in 0..steps.len() {
-        let a = steps[i].a
-        let b = steps[i].b
-        if !use_bias { steps[i].arms = steps[i].fix.arms(st[a].open(), st[b].open()) }
-        let m = Moving { va: st[a].v(), wa: st[a].w(), vb: st[b].v(), wb: st[b].w() }
+        let a = steps[i].a.to_u64()
+        let b = steps[i].b.to_u64()
+        let sa = open(on, st, a)
+        let sb = open(on, st, b)
+        if !use_bias { steps[i].arms = steps[i].fix.arms(sa, sb) }
+        let m = Moving { va: sa.v, wa: sa.w, vb: sb.v, wb: sb.w }
         steps[i].load.solve(js[steps[i].joint].def, steps[i].fix, mut m, steps[i].arms, h, inv_h, use_bias)
-        keep(mut st, a, b, m)
+        keep(on, mut st, a, b, sa, sb, m)
     }
 }
 
 /// Remembers the force each joint carried.
-fn store_joints(mut js: Vec<Joint>, steps: Vec<JointStep>, inv_h: f32) {
-    for i in 0..steps.len() {
-        let s = steps[i]
-        let (p, _, lb) = s.load.total(s.fix.kind, s.arms)
-        js[s.joint].force = p.scale(inv_h)
-        js[s.joint].torque = (lb - cross(s.arms.rb, p)) * inv_h
-        let j = s.load
-        let sum = j.linear.x.abs() + j.linear.y.abs() + j.angular.abs() + j.spring.abs() + j.motor.abs() + j.low + j.high + j.drive.x.abs() + j.drive.y.abs()
-        if !(sum < 1.0e15) { j = Load {} }
-        js[s.joint].load = j
-    }
+fn store_joints(mut js: Vec<Joint>, steps: [JointStep], inv_h: f32) {
+    for i in 0..steps.len() { js[steps[i].joint].store(steps[i], inv_h) }
+}
+
+fn Joint.store(mut to: Joint, s: JointStep, inv_h: f32) {
+    let j = s.load
+    let (p, _, lb) = j.total(s.fix.kind, s.arms)
+    to.force = p.times(inv_h)
+    to.torque = (lb - cross(s.arms.rb, p)) * inv_h
+    let sum = j.linear.x.abs() + j.linear.y.abs() + j.angular.abs() + j.spring.abs() + j.motor.abs() + j.low + j.high + j.drive.x.abs() + j.drive.y.abs()
+    if !(sum < 1.0e15) { j = Load {} }
+    to.load = j
 }
 
 /// A joint of two bodies at a world pose: `at_a` and `at_b` are filled in. Set the kind and the
@@ -600,12 +608,12 @@ pub fn World.joint(w: World, id: physics.JointId) -> Option<JointView> {
     let j = w.joints[id.index()]
     let a = w.bodies[j.def.a.index()].pose
     let b = w.bodies[j.def.b.index()].pose
-    let d = b.apply(j.def.at_b.p).sub(a.apply(j.def.at_a.p))
+    let d = b.apply(j.def.at_b.p).minus(a.apply(j.def.at_a.p))
     let qa = a.q.mul(j.def.at_a.q)
     let axis = qa.apply(vec(1.0, 0.0))
     let (place, error) = match j.def.kind {
         .Distance => (norm(d), if j.def.limits is .None && j.def.spring is .None && j.def.motor is .None { (norm(d) - j.def.length).abs() } else { 0.0 })
-        .Slider => (axis.dot(d), cross(axis, d).abs())
+        .Slider => (axis.dotted(d), cross(axis, d).abs())
         _ => (qa.to(b.q.mul(j.def.at_b.q)).angle(), norm(d))
     }
     .Some(JointView { def: j.def, place: place, force: j.force, torque: j.torque, error: error })

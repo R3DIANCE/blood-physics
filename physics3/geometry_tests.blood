@@ -247,7 +247,7 @@ fn touch_flaw(a: Hull, b: Hull, at: Pose, t: Touch) -> str {
 
 test "contact points of hulls agree with trying every axis" (seed: u64) {
     let d = Dice { state: seed + 5 }
-    let cuts = Cuts { now: [], next: [] }
+    let cuts = Cuts {}
     let touching: u64 = 0
     for k in 0..300u64 {
         let a = if k % 3 == 0 { (try box_hull(vec(d.in(0.1, 1.0), d.in(0.1, 1.0), d.in(0.1, 1.0)), Pose {})).ok() ?? Hull.nothing() } else { some_hull(mut d, 1.0) }
@@ -276,7 +276,7 @@ test "contact points of hulls agree with trying every axis" (seed: u64) {
 
 test "moving along the normal ends every overlap of two hulls" (seed: u64) {
     let d = Dice { state: seed + 5 }
-    let cuts = Cuts { now: [], next: [] }
+    let cuts = Cuts {}
     for k in 0..200u64 {
         let a = if k % 3 == 0 { (try box_hull(vec(d.in(0.1, 1.0), d.in(0.1, 1.0), d.in(0.1, 1.0)), Pose {})).ok() ?? Hull.nothing() } else { some_hull(mut d, 1.0) }
         let b = if k % 2 == 0 { (try box_hull(vec(d.in(0.1, 1.0), d.in(0.1, 1.0), d.in(0.1, 1.0)), Pose {})).ok() ?? Hull.nothing() } else { some_hull(mut d, 1.0) }
@@ -292,7 +292,7 @@ test "moving along the normal ends every overlap of two hulls" (seed: u64) {
 }
 
 test "boxes that lie on each other touch at four points" {
-    let cuts = Cuts { now: [], next: [] }
+    let cuts = Cuts {}
     let a = (try box_hull(vec(1.0, 1.0, 1.0), Pose {})).ok() ?? Hull.nothing()
     for angle in [0.0f32, 0.3, 0.7853982, 1.2] {
         let axis = Axis {}

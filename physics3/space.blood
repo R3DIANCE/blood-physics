@@ -10,20 +10,20 @@ pub struct Pose {
 }
 
 /// The world point of the local point `v`.
-@inline
-pub fn Pose.apply(t: Pose, v: math.Vec3) -> math.Vec3 { rotate(t.q, v).add(t.p) }
+@inline(always)
+pub fn Pose.apply(t: Pose, v: math.Vec3) -> math.Vec3 { rotate(t.q, v).plus(t.p) }
 
 /// The local point of the world point `v`.
-@inline
-pub fn Pose.undo(t: Pose, v: math.Vec3) -> math.Vec3 { unrotate(t.q, v.sub(t.p)) }
+@inline(always)
+pub fn Pose.undo(t: Pose, v: math.Vec3) -> math.Vec3 { unrotate(t.q, v.minus(t.p)) }
 
 /// Where `b` is as seen from `a`.
-@inline
-pub fn Pose.to(a: Pose, b: Pose) -> Pose { Pose { p: unrotate(a.q, b.p.sub(a.p)), q: between(a.q, b.q) } }
+@inline(always)
+pub fn Pose.to(a: Pose, b: Pose) -> Pose { Pose { p: unrotate(a.q, b.p.minus(a.p)), q: between(a.q, b.q) } }
 
 /// Where `b`, given in the frame of `a`, is in the world.
-@inline
-pub fn Pose.then(a: Pose, b: Pose) -> Pose { Pose { p: a.apply(b.p), q: a.q.mul(b.q) } }
+@inline(always)
+pub fn Pose.then(a: Pose, b: Pose) -> Pose { Pose { p: a.apply(b.p), q: a.q.turning(b.q) } }
 
 /// The rotation by `radians` about `axis`, counterclockwise when the axis points at you. No axis
 /// is no rotation. The same bits on every system, unlike `math.Quat.from_axis_angle`.
@@ -52,7 +52,7 @@ pub fn facing_x(v: math.Vec3) -> math.Quat {
 }
 
 /// `q` turns `v`. `q` must have length 1; `math.Quat.mul_vec3` makes sure of that every time.
-@inline
+@inline(always)
 pub fn rotate(q: math.Quat, v: math.Vec3) -> math.Vec3 {
     let tx = 2.0 * (q.y * v.z - q.z * v.y)
     let ty = 2.0 * (q.z * v.x - q.x * v.z)
@@ -61,14 +61,14 @@ pub fn rotate(q: math.Quat, v: math.Vec3) -> math.Vec3 {
 }
 
 /// Undoes [[rotate]].
-@inline
+@inline(always)
 pub fn unrotate(q: math.Quat, v: math.Vec3) -> math.Vec3 { rotate(math.Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }, v) }
 
 /// The rotation from `a` to `b`, as seen from `a`.
-@inline
-fn between(a: math.Quat, b: math.Quat) -> math.Quat { math.Quat { x: -a.x, y: -a.y, z: -a.z, w: a.w }.mul(b) }
+@inline(always)
+fn between(a: math.Quat, b: math.Quat) -> math.Quat { a.undone().turning(b) }
 
-@inline
+@inline(always)
 fn unit_quat(q: math.Quat) -> math.Quat {
     let m = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
     if !(m > 0.0) { return math.Quat.IDENTITY }
@@ -77,9 +77,9 @@ fn unit_quat(q: math.Quat) -> math.Quat {
 }
 
 /// Between `q` and `r` on the shorter way.
-@inline
+@inline(always)
 fn quat_mix(q: math.Quat, r: math.Quat, t: f32) -> math.Quat {
-    let s = if q.dot(r) < 0.0 { -(1.0 - t) } else { 1.0 - t }
+    let s = if q.likeness(r) < 0.0 { -(1.0 - t) } else { 1.0 - t }
     unit_quat(math.Quat { x: s * q.x + t * r.x, y: s * q.y + t * r.y, z: s * q.z + t * r.z, w: s * q.w + t * r.w })
 }
 
@@ -87,7 +87,7 @@ fn quat_mix(q: math.Quat, r: math.Quat, t: f32) -> math.Quat {
 @derive(Copy)
 struct Turn { x: math.Vec3, y: math.Vec3, z: math.Vec3 }
 
-@inline
+@inline(always)
 fn Turn.new(q: math.Quat) -> Turn {
     let xx = q.x * q.x
     let yy = q.y * q.y
@@ -104,13 +104,13 @@ fn Turn.new(q: math.Quat) -> Turn {
     }
 }
 
-@inline
+@inline(always)
 fn Turn.apply(m: Turn, v: math.Vec3) -> math.Vec3 {
     vec(m.x.x * v.x + m.y.x * v.y + m.z.x * v.z, m.x.y * v.x + m.y.y * v.y + m.z.y * v.z, m.x.z * v.x + m.y.z * v.y + m.z.z * v.z)
 }
 
-@inline
-fn Turn.undo(m: Turn, v: math.Vec3) -> math.Vec3 { vec(m.x.dot(v), m.y.dot(v), m.z.dot(v)) }
+@inline(always)
+fn Turn.undo(m: Turn, v: math.Vec3) -> math.Vec3 { vec(m.x.dotted(v), m.y.dotted(v), m.z.dotted(v)) }
 
 /// How hard something is to turn about each axis: a symmetric 3 by 3 matrix.
 @derive(Copy, Eq)
@@ -123,17 +123,17 @@ pub struct Inertia {
     pub yz: f32 = 0.0
 }
 
-@inline
+@inline(always)
 fn Inertia.apply(m: Inertia, v: math.Vec3) -> math.Vec3 {
     vec(m.xx * v.x + m.xy * v.y + m.xz * v.z, m.xy * v.x + m.yy * v.y + m.yz * v.z, m.xz * v.x + m.yz * v.y + m.zz * v.z)
 }
 
-@inline
+@inline(always)
 fn Inertia.add(a: Inertia, b: Inertia) -> Inertia {
     Inertia { xx: a.xx + b.xx, yy: a.yy + b.yy, zz: a.zz + b.zz, xy: a.xy + b.xy, xz: a.xz + b.xz, yz: a.yz + b.yz }
 }
 
-@inline
+@inline(always)
 fn Inertia.scale(a: Inertia, s: f32) -> Inertia {
     Inertia { xx: s * a.xx, yy: s * a.yy, zz: s * a.zz, xy: s * a.xy, xz: s * a.xz, yz: s * a.yz }
 }
@@ -181,33 +181,33 @@ pub struct Aabb {
     pub hi: math.Vec3 = math.Vec3.ZERO
 }
 
-@inline
-pub fn Aabb.around(center: math.Vec3, half: math.Vec3) -> Aabb { Aabb { lo: center.sub(half), hi: center.add(half) } }
+@inline(always)
+pub fn Aabb.around(center: math.Vec3, half: math.Vec3) -> Aabb { Aabb { lo: center.minus(half), hi: center.plus(half) } }
 
-@inline
-pub fn Aabb.grow(b: Aabb, by: f32) -> Aabb { Aabb { lo: b.lo.sub(vec(by, by, by)), hi: b.hi.add(vec(by, by, by)) } }
+@inline(always)
+pub fn Aabb.grow(b: Aabb, by: f32) -> Aabb { Aabb { lo: b.lo.minus(vec(by, by, by)), hi: b.hi.plus(vec(by, by, by)) } }
 
 impl physics.Bounds for Aabb {
-    @inline
+    @inline(always)
     fn union(a: Aabb, b: Aabb) -> Aabb { Aabb { lo: low(a.lo, b.lo), hi: high(a.hi, b.hi) } }
-    @inline
+    @inline(always)
     fn cost(a: Aabb) -> f32 {
-        let d = a.hi.sub(a.lo)
+        let d = a.hi.minus(a.lo)
         d.x * d.y + d.y * d.z + d.z * d.x
     }
-    @inline
+    @inline(always)
     fn overlaps(a: Aabb, b: Aabb) -> bool {
         a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y && a.lo.z <= b.hi.z && b.lo.z <= a.hi.z
     }
-    @inline
+    @inline(always)
     fn contains(a: Aabb, b: Aabb) -> bool {
         a.lo.x <= b.lo.x && a.lo.y <= b.lo.y && a.lo.z <= b.lo.z && a.hi.x >= b.hi.x && a.hi.y >= b.hi.y && a.hi.z >= b.hi.z
     }
-    @inline
+    @inline(always)
     fn middle(a: Aabb, axis: u32) -> f32 {
         if axis == 0 { a.lo.x + a.hi.x } else if axis == 1 { a.lo.y + a.hi.y } else { a.lo.z + a.hi.z }
     }
-    @inline
+    @inline(always)
     fn axes(_: Aabb) -> u32 { 3 }
 }
 
@@ -227,20 +227,20 @@ fn mix(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 {
 @inline(always)
 fn norm(v: math.Vec3) -> f32 { (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() }
 /// The direction of `v`, or zero when it has none.
-@inline
+@inline(always)
 fn unit(v: math.Vec3) -> math.Vec3 {
     let n = norm(v)
     if !(n > 1.0e-18) { return math.Vec3.ZERO }
-    v.scale(1.0 / n)
+    v.times(1.0 / n)
 }
 /// Some direction at a right angle to the direction `v`.
-@inline
+@inline(always)
 fn across(v: math.Vec3) -> math.Vec3 {
     // With x that small, y and z cannot both be small.
     let p = if physics.is_within(v.x, 0.5) { vec(0.0, v.z, -v.y) } else { vec(v.y, -v.x, 0.0) }
     unit(p)
 }
-@inline
+@inline(always)
 fn is_sane(v: math.Vec3) -> bool {
     physics.is_within(v.x, physics.HUGE) && physics.is_within(v.y, physics.HUGE) && physics.is_within(v.z, physics.HUGE)
 }

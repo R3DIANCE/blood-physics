@@ -19,8 +19,12 @@ pub const OVERFLOW: u32 = 24
 priv const SHARED_COLORS: u32 = 0x000F_FFFF
 priv const STATIC_COLORS: u32 = 0x00FF_FFFE
 
+/// The order in which colours are solved: the overflow first, so that the others have the last word.
+@inline(always)
+pub fn Net.color_at(k: u32) -> u32 { if k == 0 { OVERFLOW } else { k - 1 } }
+
 /// One end of a contact or joint: its number and which end, plus one. 0 is the end of a list.
-@inline
+@inline(always)
 priv fn end_of(e: u32, side: u32) -> u32 { ((e << 1) | side) + 1 }
 
 @derive(Copy)
@@ -36,8 +40,9 @@ pub struct Node {
     /// First contact and first joint, as list ends.
     pub contacts: u32 = 0
     pub joints: u32 = 0
-    /// One bit for each colour this body is in.
+    /// One bit for each colour this body is in, for contacts and for joints.
     priv colors: u32 = 0
+    priv joint_colors: u32 = 0
 }
 
 /// A contact or a joint between bodies `a` and `b`.
@@ -49,7 +54,7 @@ pub struct Edge {
     pub prev: [u32; 2] = [0, 0]
     /// Place in the active list, or `NONE` while neither body is awake.
     pub active: u32 = 0xFFFF_FFFF
-    /// Contacts only: the colour and the place in it.
+    /// The colour, or `NONE` when there is nothing to solve, and the place in it.
     pub color: u32 = 0xFFFF_FFFF
     pub slot: u32 = 0
     /// Whether it holds its bodies together: a touching contact, or any joint.
@@ -80,20 +85,26 @@ pub struct Net {
     pub active_joints: Vec<u32>
     /// The touching contacts of each colour, the overflow last.
     pub colors: Vec<Vec<u32>>
+    /// The active joints of each colour, the overflow last.
+    pub joint_colors: Vec<Vec<u32>>
     pub touching: u64
     priv stack: Vec<u32>
 }
 
 pub fn Net.new() -> Net {
     let colors: Vec<Vec<u32>> = []
-    for _ in 0..COLORS + 1 { colors.push([]) }
+    let joint_colors: Vec<Vec<u32>> = []
+    for _ in 0..COLORS + 1 {
+        colors.push([])
+        joint_colors.push([])
+    }
     Net {
         nodes: [], contacts: [], joints: [], islands: [], free_islands: [], awake: [], active_contacts: [],
-        active_joints: [], colors: move colors, touching: 0, stack: [],
+        active_joints: [], colors: move colors, joint_colors: move joint_colors, touching: 0, stack: [],
     }
 }
 
-@inline
+@inline(always)
 pub fn Net.is_awake(n: Net, body: u32) -> bool { n.nodes[body].awake != NONE }
 
 /// Adds body `i`, a new slot or one that was given back.
@@ -175,13 +186,13 @@ priv fn Net.merge(mut n: Net, a: u32, b: u32) {
     n.free_islands.push(gone)
 }
 
-@inline
+@inline(always)
 priv fn Net.wake_node(mut n: Net, i: u32) {
     n.nodes[i].awake = n.awake.len().to_u32()
     n.awake.push(i)
 }
 
-@inline
+@inline(always)
 priv fn Net.sleep_node(mut n: Net, i: u32) {
     let at = n.nodes[i].awake
     if at == NONE { return }
@@ -192,7 +203,7 @@ priv fn Net.sleep_node(mut n: Net, i: u32) {
     n.nodes[i].awake = NONE
 }
 
-@inline
+@inline(always)
 priv fn edge_push(mut nodes: Vec<Node>, mut edges: Vec<Edge>, e: u32, side: u64, body: u32, joints: bool) {
     let end = end_of(e, side.to_u32())
     let first = if joints { nodes[body].joints } else { nodes[body].contacts }
@@ -202,7 +213,7 @@ priv fn edge_push(mut nodes: Vec<Node>, mut edges: Vec<Edge>, e: u32, side: u64,
     if joints { nodes[body].joints = end } else { nodes[body].contacts = end }
 }
 
-@inline
+@inline(always)
 priv fn edge_pull(mut nodes: Vec<Node>, mut edges: Vec<Edge>, e: u32, side: u64, body: u32, joints: bool) {
     let prev = edges[e].prev[side]
     let next = edges[e].next[side]
@@ -216,14 +227,14 @@ priv fn edge_pull(mut nodes: Vec<Node>, mut edges: Vec<Edge>, e: u32, side: u64,
     }
 }
 
-@inline
+@inline(always)
 priv fn activate(mut edges: Vec<Edge>, mut active: Vec<u32>, e: u32) {
     if edges[e].active != NONE { return }
     edges[e].active = active.len().to_u32()
     active.push(e)
 }
 
-@inline
+@inline(always)
 priv fn deactivate(mut edges: Vec<Edge>, mut active: Vec<u32>, e: u32) {
     let at = edges[e].active
     if at == NONE { return }
@@ -275,14 +286,54 @@ pub fn Net.add_joint(mut n: Net, e: u32, a: u32, b: u32) {
     n.joints[e] = Edge { a: a, b: b, binds: true }
     edge_push(mut n.nodes, mut n.joints, e, 0, a, true)
     edge_push(mut n.nodes, mut n.joints, e, 1, b, true)
-    if n.is_awake(a) || n.is_awake(b) { activate(mut n.joints, mut n.active_joints, e) }
+    if n.is_awake(a) || n.is_awake(b) { n.start_joint(e) }
     n.bind(a, b)
+}
+
+/// An active joint gets a colour neither of its dynamic bodies has among their joints.
+priv fn Net.start_joint(mut n: Net, e: u32) {
+    if n.joints[e].active != NONE { return }
+    activate(mut n.joints, mut n.active_joints, e)
+    let a = n.joints[e].a
+    let b = n.joints[e].b
+    let da = n.nodes[a].kind is .Dynamic
+    let db = n.nodes[b].kind is .Dynamic
+    let used = (if da { n.nodes[a].joint_colors } else { 0 }) | (if db { n.nodes[b].joint_colors } else { 0 })
+    let free = 0x00FF_FFFF & ~used
+    let color = OVERFLOW
+    if free != 0 {
+        color = free.trailing_zeros()
+        if da { n.nodes[a].joint_colors = n.nodes[a].joint_colors | (1 << color) }
+        if db { n.nodes[b].joint_colors = n.nodes[b].joint_colors | (1 << color) }
+    }
+    n.joints[e].color = color
+    n.joints[e].slot = n.joint_colors[color].len().to_u32()
+    n.joint_colors[color].push(e)
+}
+
+priv fn Net.stop_joint(mut n: Net, e: u32) {
+    if n.joints[e].active == NONE { return }
+    deactivate(mut n.joints, mut n.active_joints, e)
+    let color = n.joints[e].color
+    if color != OVERFLOW {
+        let a = n.joints[e].a
+        let b = n.joints[e].b
+        if n.nodes[a].kind is .Dynamic { n.nodes[a].joint_colors = n.nodes[a].joint_colors & ~(1 << color) }
+        if n.nodes[b].kind is .Dynamic { n.nodes[b].joint_colors = n.nodes[b].joint_colors & ~(1 << color) }
+    }
+    let at = n.joints[e].slot
+    let last = n.joint_colors[color].len() - 1
+    let moved = n.joint_colors[color][last]
+    n.joint_colors[color][at] = moved
+    n.joints[moved].slot = at
+    n.joint_colors[color].truncate(last)
+    n.joints[e].color = NONE
 }
 
 pub fn Net.remove_joint(mut n: Net, e: u32) {
     let a = n.joints[e].a
     let b = n.joints[e].b
-    deactivate(mut n.joints, mut n.active_joints, e)
+    n.stop_joint(e)
     edge_pull(mut n.nodes, mut n.joints, e, 0, a, true)
     edge_pull(mut n.nodes, mut n.joints, e, 1, b, true)
     n.joints[e].binds = false
@@ -290,7 +341,7 @@ pub fn Net.remove_joint(mut n: Net, e: u32) {
 }
 
 /// Whether both bodies are dynamic, which is when a connection carries sleep and motion across.
-@inline
+@inline(always)
 priv fn Net.both_dynamic(n: Net, a: u32, b: u32) -> bool {
     n.nodes[a].kind is .Dynamic && n.nodes[b].kind is .Dynamic
 }
@@ -304,13 +355,13 @@ priv fn Net.bind(mut n: Net, a: u32, b: u32) {
     n.merge(a, b)
 }
 
-@inline
+@inline(always)
 priv fn Net.cut(mut n: Net, a: u32, b: u32) {
     if n.both_dynamic(a, b) { n.islands[n.nodes[a].island].cuts += 1 }
 }
 
 /// Whether every dynamic body of contact `e` is awake, so that it can be solved.
-@inline
+@inline(always)
 priv fn Net.is_solvable(n: Net, e: u32) -> bool {
     let a = n.nodes[n.contacts[e].a]
     let b = n.nodes[n.contacts[e].b]
@@ -379,7 +430,7 @@ pub fn Net.wake(mut n: Net, body: u32) -> bool {
         at = n.nodes[i].joints
         while at != 0 {
             let e = (at - 1) >> 1
-            activate(mut n.joints, mut n.active_joints, e)
+            n.start_joint(e)
             at = n.joints[e].next[(at - 1) & 1]
         }
         i = n.nodes[i].next
@@ -411,7 +462,7 @@ pub fn Net.sleep_island(mut n: Net, island: u32) {
             let e = (at - 1) >> 1
             let side = (at - 1) & 1
             let other = if side == 0 { n.joints[e].b } else { n.joints[e].a }
-            if !n.is_awake(other) { deactivate(mut n.joints, mut n.active_joints, e) }
+            if !n.is_awake(other) { n.stop_joint(e) }
             at = n.joints[e].next[side]
         }
         i = n.nodes[i].next
@@ -508,8 +559,15 @@ pub fn Net.check(n: Net) {
         assert colors == node.colors
         at = node.joints
         prev = 0
+        colors = 0
         while at != 0 {
             let e = n.joints[(at - 1) >> 1]
+            assert (e.color == NONE) == (e.active == NONE)
+            if e.color != NONE { assert n.joint_colors[e.color][e.slot] == (at - 1) >> 1 }
+            if e.color != NONE && e.color != OVERFLOW && node.kind is .Dynamic {
+                assert (colors & (1 << e.color)) == 0
+                colors |= 1 << e.color
+            }
             let side = (at - 1) & 1
             assert e.prev[side] == prev
             assert (e.active != NONE) == (n.is_awake(e.a) || n.is_awake(e.b))
@@ -518,6 +576,7 @@ pub fn Net.check(n: Net) {
             prev = at
             at = e.next[side]
         }
+        assert colors == node.joint_colors
         if node.island != NONE {
             let s = n.islands[node.island]
             assert (s.head == i) == (node.prev == NONE)
@@ -544,9 +603,10 @@ pub fn Net.bytes(n: Net) -> u64 {
     sum += n.islands.cap() * std.mem.size_of<Island>()
     sum += (n.awake.cap() + n.active_contacts.cap() + n.active_joints.cap() + n.stack.cap() + n.free_islands.cap()) * 4
     for c in n.colors { sum += c.cap() * 4 }
+    for c in n.joint_colors { sum += c.cap() * 4 }
     sum
 }
 
 /// The next body of the same island, or `NONE`.
-@inline
+@inline(always)
 pub fn Net.next_of(n: Net, i: u32) -> u32 { n.nodes[i].next }

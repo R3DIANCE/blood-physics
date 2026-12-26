@@ -44,9 +44,9 @@ impl Cloud for Few {
     @inline
     fn furthest(c: Few, d: math.Vec3) -> u64 {
         let best: u64 = 0
-        let value = c.p[0].dot(d)
+        let value = c.p[0].dotted(d)
         for i in 1..c.n.to_u64() {
-            let v = c.p[i].dot(d)
+            let v = c.p[i].dotted(d)
             if v > value {
                 value = v
                 best = i
@@ -54,7 +54,7 @@ impl Cloud for Few {
         }
         best
     }
-    @inline
+    @inline(always)
     fn at(c: Few, i: u64) -> math.Vec3 { c.p[i] }
     fn reach(c: Few, v: math.Vec3) -> f32 {
         let far: f32 = 0.0
@@ -64,9 +64,9 @@ impl Cloud for Few {
 }
 
 impl Cloud for Hull {
-    @inline
+    @inline(always)
     fn furthest(c: Hull, d: math.Vec3) -> u64 { c.support(d) }
-    @inline
+    @inline(always)
     fn at(c: Hull, i: u64) -> math.Vec3 { c.points[i] }
     fn reach(c: Hull, v: math.Vec3) -> f32 { c.extent(v).most }
 }
@@ -88,30 +88,30 @@ struct Simplex { v: [Corner; 4], n: u32 }
 /// The shares of the corners of a triangle in its point closest to the origin; 0 for corners that
 /// do not matter.
 fn triangle_shares(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> (f32, f32, f32) {
-    let ab = b.sub(a)
-    let ac = c.sub(a)
-    let d1 = -ab.dot(a)
-    let d2 = -ac.dot(a)
+    let ab = b.minus(a)
+    let ac = c.minus(a)
+    let d1 = -ab.dotted(a)
+    let d2 = -ac.dotted(a)
     if d1 <= 0.0 && d2 <= 0.0 { return (1.0, 0.0, 0.0) }
-    let d3 = -ab.dot(b)
-    let d4 = -ac.dot(b)
+    let d3 = -ab.dotted(b)
+    let d4 = -ac.dotted(b)
     if d3 >= 0.0 && d4 <= d3 { return (0.0, 1.0, 0.0) }
-    let d5 = -ab.dot(c)
-    let d6 = -ac.dot(c)
+    let d5 = -ab.dotted(c)
+    let d6 = -ac.dotted(c)
     if d6 >= 0.0 && d5 <= d6 { return (0.0, 0.0, 1.0) }
     // Areas from the normal, which is more exact than from the products above.
-    let n = ab.cross(ac)
-    let vc = n.dot(a.cross(b))
+    let n = ab.crossed(ac)
+    let vc = n.dotted(a.crossed(b))
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let t = d1 / (d1 - d3)
         return (1.0 - t, t, 0.0)
     }
-    let vb = n.dot(c.cross(a))
+    let vb = n.dotted(c.crossed(a))
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let t = d2 / (d2 - d6)
         return (1.0 - t, 0.0, t)
     }
-    let va = n.dot(b.cross(c))
+    let va = n.dotted(b.crossed(c))
     if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
         let t = (d4 - d3) / (d4 - d3 + (d5 - d6))
         return (0.0, 1.0 - t, t)
@@ -148,9 +148,9 @@ fn Simplex.solve(mut s: Simplex) -> math.Vec3 {
     }
     let b = s.v[1].w
     if s.n == 2 {
-        let e = b.sub(a)
-        let ee = e.dot(e)
-        let t = if ee > 0.0 { physics.within(-a.dot(e) / ee, 0.0, 1.0) } else { 0.0 }
+        let e = b.minus(a)
+        let ee = e.dotted(e)
+        let t = if ee > 0.0 { physics.within(-a.dotted(e) / ee, 0.0, 1.0) } else { 0.0 }
         return s.reduce([1.0 - t, t, 0.0, 0.0])
     }
     let c = s.v[2].w
@@ -163,21 +163,21 @@ fn Simplex.solve(mut s: Simplex) -> math.Vec3 {
     let shares: [f32; 4] = [0.0; 4]
     let is_outside = false
     // The volume and the four volumes with the origin in place of a corner.
-    let whole = b.sub(a).dot(c.sub(a).cross(d.sub(a)))
-    let ab = a.sub(d)
-    let size = norm(b.sub(a)) * norm(c.sub(a)) * norm(ab)
+    let whole = b.minus(a).dotted(c.minus(a).crossed(d.minus(a)))
+    let ab = a.minus(d)
+    let size = norm(b.minus(a)) * norm(c.minus(a)) * norm(ab)
     let is_flat = !(whole.abs() > 1.0e-6 * size)
     let faces = [(a, b, c, d, 0u64, 1u64, 2u64), (a, c, d, b, 0, 2, 3), (a, d, b, c, 0, 3, 1), (b, d, c, a, 1, 3, 2)]
     for (p, q, r, other, i, j, k) in faces {
-        let n = q.sub(p).cross(r.sub(p))
-        let here = -n.dot(p)
-        let there = n.dot(other.sub(p))
+        let n = q.minus(p).crossed(r.minus(p))
+        let here = -n.dotted(p)
+        let there = n.dotted(other.minus(p))
         // Beyond this face as seen from the fourth corner.
         if is_flat || here * there <= 0.0 {
             is_outside = true
             let (x, y, z) = triangle_shares(p, q, r)
-            let v = p.scale(x).add(q.scale(y)).add(r.scale(z))
-            let vv = v.dot(v)
+            let v = p.times(x).plus(q.times(y)).plus(r.times(z))
+            let vv = v.dotted(v)
             if vv < best {
                 best = vv
                 shares = [0.0; 4]
@@ -190,9 +190,9 @@ fn Simplex.solve(mut s: Simplex) -> math.Vec3 {
     if !is_outside {
         // The shares are the volumes opposite each corner.
         let k = 1.0 / whole
-        let sb = k * a.neg().dot(c.sub(a).cross(d.sub(a)))
-        let sc = k * b.sub(a).dot(a.neg().cross(d.sub(a)))
-        let sd = k * b.sub(a).dot(c.sub(a).cross(a.neg()))
+        let sb = k * a.negated().dotted(c.minus(a).crossed(d.minus(a)))
+        let sc = k * b.minus(a).dotted(a.negated().crossed(d.minus(a)))
+        let sd = k * b.minus(a).dotted(c.minus(a).crossed(a.negated()))
         s.v[0].share = 1.0 - sb - sc - sd
         s.v[1].share = sb
         s.v[2].share = sc
@@ -216,24 +216,24 @@ struct Gap {
 fn distance<A: Cloud, B: Cloud>(a: A, b: B, b_at: Pose) -> Gap {
     let turn = Turn.new(b_at.q)
     let first = a.at(0)
-    let second = turn.apply(b.at(0)).add(b_at.p)
-    let s = Simplex { v: [Corner { a: first, b: second, w: first.sub(second) }, Corner {}, Corner {}, Corner {}], n: 1 }
+    let second = turn.apply(b.at(0)).plus(b_at.p)
+    let s = Simplex { v: [Corner { a: first, b: second, w: first.minus(second) }, Corner {}, Corner {}, Corner {}], n: 1 }
     let v = s.v[0].w
     let overlaps = false
     for _ in 0..32u64 {
-        let vv = v.dot(v)
+        let vv = v.dotted(v)
         // Closer than a thousandth of a millimetre counts as overlapping.
         if vv < 1.0e-12 {
             overlaps = true
             break
         }
-        let ia = a.furthest(v.neg())
+        let ia = a.furthest(v.negated())
         let ib = b.furthest(turn.undo(v))
         let pa = a.at(ia)
-        let pb = turn.apply(b.at(ib)).add(b_at.p)
-        let w = pa.sub(pb)
+        let pb = turn.apply(b.at(ib)).plus(b_at.p)
+        let w = pa.minus(pb)
         // No point is closer than this one along `v`, up to rounding.
-        if vv - v.dot(w) <= 1.0e-6 * vv { break }
+        if vv - v.dotted(w) <= 1.0e-6 * vv { break }
         let is_known = false
         for i in 0..s.n {
             if s.v[i].ia == ia && s.v[i].ib == ib { is_known = true }
@@ -248,7 +248,7 @@ fn distance<A: Cloud, B: Cloud>(a: A, b: B, b_at: Pose) -> Gap {
             break
         }
         // Rounding has taken over once the distance no longer shrinks.
-        if !(next.dot(next) < vv) {
+        if !(next.dotted(next) < vv) {
             s = old
             break
         }
@@ -261,7 +261,7 @@ fn distance<A: Cloud, B: Cloud>(a: A, b: B, b_at: Pose) -> Gap {
     }
     if !overlaps {
         g.distance = norm(v)
-        g.normal = unit(v.neg())
+        g.normal = unit(v.negated())
     }
     g
 }
@@ -277,15 +277,15 @@ struct Sweep {
     q1: math.Quat = math.Quat.IDENTITY
 }
 
-@inline
+@inline(always)
 fn Sweep.pose_at(s: Sweep, t: f32) -> Pose {
     let q = quat_mix(s.q0, s.q1, t)
-    Pose { p: mix(s.c0, s.c1, t).sub(rotate(q, s.local)), q: q }
+    Pose { p: mix(s.c0, s.c1, t).minus(rotate(q, s.local)), q: q }
 }
 
 /// The largest turn in radians within the sweep, a little more than the truth.
 fn Sweep.turning(s: Sweep) -> f32 {
-    let k: f32 = if s.q0.dot(s.q1) < 0.0 { -1.0 } else { 1.0 }
+    let k: f32 = if s.q0.likeness(s.q1) < 0.0 { -1.0 } else { 1.0 }
     let x = s.q1.x - k * s.q0.x
     let y = s.q1.y - k * s.q0.y
     let z = s.q1.z - k * s.q0.z
@@ -301,14 +301,14 @@ fn first_touch<A: Cloud, B: Cloud>(a: A, ra: f32, sa: Sweep, b: B, rb: f32, sb: 
     let target = physics.most(physics.SLOP, ra + rb - physics.SLOP)
     let tolerance = 0.25 * physics.SLOP
     let turning = sa.turning() * a.reach(sa.local) + sb.turning() * b.reach(sb.local)
-    let way = sb.c1.sub(sb.c0).sub(sa.c1.sub(sa.c0))
+    let way = sb.c1.minus(sb.c0).minus(sa.c1.minus(sa.c0))
     let t: f32 = 0.0
     for _ in 0..48u64 {
         let xa = sa.pose_at(t)
         let g = distance<A, B>(a, b, xa.to(sb.pose_at(t)))
         if g.distance <= target + tolerance { return .Some(t) }
         // How fast the gap can close along the present normal.
-        let speed = turning - way.dot(rotate(xa.q, g.normal))
+        let speed = turning - way.dotted(rotate(xa.q, g.normal))
         if speed <= 0.0 { return .None }
         t += (g.distance - target) / speed
         if t >= limit { return .None }
@@ -330,7 +330,7 @@ fn cast_cloud<A: Cloud, B: Cloud>(a: A, ra: f32, b: B, rb: f32, b_at: Pose, way:
     for _ in 0..48u64 {
         let g = distance<A, B>(a, b, Pose { p: along(b_at.p, t, way), q: b_at.q })
         if g.distance <= ra + rb { return .Some(CastHit { fraction: t, normal: math.Vec3.ZERO, point: g.a }) }
-        let speed = -way.dot(g.normal)
+        let speed = -way.dotted(g.normal)
         // Along the surface or away from it.
         if speed <= 0.0 { return .None }
         if g.distance <= target + tolerance {

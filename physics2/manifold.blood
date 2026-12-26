@@ -14,7 +14,7 @@ struct Touch {
     n: u32 = 0
 }
 
-@inline
+@inline(always)
 fn touch_id(a: u64, b: u64) -> u32 { ((a << 8) | b).to_u32() }
 
 fn one_touch(normal: math.Vec2, ca: math.Vec2, cb: math.Vec2, gap: f32, id: u32) -> Touch {
@@ -36,7 +36,7 @@ struct Round {
 /// A capsule or line `a` against a circle whose centre is `pb` in the frame of `a`.
 fn touch_round_circle(a: Round, pb: math.Vec2, rb: f32) -> Touch {
     let pa = nearest_on(a.a, a.b, pb)
-    let d = pb.sub(pa)
+    let d = pb.minus(pa)
     let dist = norm(d)
     let n = unit(d)
     let gap = dist - a.radius - rb
@@ -48,7 +48,7 @@ fn touch_polygon_circle(a: Polygon, pb: math.Vec2, rb: f32) -> Touch {
     let best: u64 = 0
     let gap = -std.f32.MAX
     for i in 0..a.len() {
-        let s = a.normal(i).dot(pb.sub(a.corner(i)))
+        let s = a.normal(i).dotted(pb.minus(a.corner(i)))
         if s > gap {
             gap = s
             best = i
@@ -58,18 +58,18 @@ fn touch_polygon_circle(a: Polygon, pb: math.Vec2, rb: f32) -> Touch {
     if gap > radius + physics.SPECULATIVE { return Touch {} }
     let v1 = a.corner(best)
     let v2 = a.corner(if best + 1 < a.len() { best + 1 } else { 0u64 })
-    let u1 = pb.sub(v1).dot(v2.sub(v1))
-    let u2 = pb.sub(v2).dot(v1.sub(v2))
+    let u1 = pb.minus(v1).dotted(v2.minus(v1))
+    let u2 = pb.minus(v2).dotted(v1.minus(v2))
     if gap > 1.1920929e-7 && (u1 < 0.0 || u2 < 0.0) {
         // Outside, nearest to a corner.
         let v = if u1 < 0.0 { v1 } else { v2 }
-        let n = unit(pb.sub(v))
-        let s = pb.sub(v).dot(n)
+        let n = unit(pb.minus(v))
+        let s = pb.minus(v).dotted(n)
         if s > radius + physics.SPECULATIVE { return Touch {} }
         return one_touch(n, along(v, a.radius, n), along(pb, -rb, n), s - radius, 0)
     }
     let n = a.normal(best)
-    let ca = along(pb, a.radius - pb.sub(v1).dot(n), n)
+    let ca = along(pb, a.radius - pb.minus(v1).dotted(n), n)
     one_touch(n, ca, along(pb, -rb, n), gap - radius, 0)
 }
 
@@ -77,57 +77,57 @@ fn touch_polygon_circle(a: Polygon, pb: math.Vec2, rb: f32) -> Touch {
 fn touch_rounds(a: Round, b: Round) -> Touch {
     let origin = a.a
     let p1 = math.Vec2.ZERO
-    let q1 = a.b.sub(origin)
-    let p2 = b.a.sub(origin)
-    let q2 = b.b.sub(origin)
+    let q1 = a.b.minus(origin)
+    let p2 = b.a.minus(origin)
+    let q2 = b.b.minus(origin)
     let near = nearest_lines(p1, q1, p2, q2)
     let radius = a.radius + b.radius
     let far = radius + physics.SPECULATIVE
     if near.dd > far * far { return Touch {} }
     let dist = near.dd.sqrt()
     let len1 = norm(q1)
-    let len2 = norm(q2.sub(p2))
+    let len2 = norm(q2.minus(p2))
     let u1 = unit(q1)
-    let u2 = unit(q2.sub(p2))
+    let u2 = unit(q2.minus(p2))
     // Does each line reach past the ends of the other?
-    let fp2 = p2.dot(u1)
-    let fq2 = q2.dot(u1)
+    let fp2 = p2.dotted(u1)
+    let fq2 = q2.dotted(u1)
     let outside_a = (fp2 <= 0.0 && fq2 <= 0.0) || (fp2 >= len1 && fq2 >= len1)
-    let fp1 = p1.sub(p2).dot(u2)
-    let fq1 = q1.sub(p2).dot(u2)
+    let fp1 = p1.minus(p2).dotted(u2)
+    let fq1 = q1.minus(p2).dotted(u2)
     let outside_b = (fp1 <= 0.0 && fq1 <= 0.0) || (fp1 >= len2 && fq1 >= len2)
     let t = Touch {}
     if !outside_a && !outside_b {
-        let (na, sa) = side_gap(left_of(u1), p2.sub(p1), q2.sub(p1))
-        let (nb, sb) = side_gap(left_of(u2), p1.sub(p2), q1.sub(p2))
+        let (na, sa) = side_gap(left_of(u1), p2.minus(p1), q2.minus(p1))
+        let (nb, sb) = side_gap(left_of(u2), p1.minus(p2), q1.minus(p2))
         // Prefer A by a hair, so that the choice does not flicker.
         if sa + 0.1 * physics.SLOP >= sb {
             t = clip_round(p1, na, len1, p2, q2, fp2, fq2, a.radius, b.radius, dist)
         } else {
             t = clip_round(p2, nb, len2, p1, q1, fp1, fq1, b.radius, a.radius, dist)
-            t.normal = nb.neg()
+            t.normal = nb.negated()
             t.id[1] = touch_id(1, 0)
         }
     }
     if t.n == 0 {
-        let d = near.b.sub(near.a)
-        let n = if d.dot(d) > 1.4210855e-14 { unit(d) } else { left_of(u1) }
+        let d = near.b.minus(near.a)
+        let n = if d.dotted(d) > 1.4210855e-14 { unit(d) } else { left_of(u1) }
         let id = touch_id(if near.f1 == 0.0 { 0 } else { 1 }, if near.f2 == 0.0 { 0 } else { 1 })
         t = one_touch(n, along(near.a, a.radius, n), along(near.b, -b.radius, n), dist - radius, id)
     }
-    t.point[0] = t.point[0].add(origin)
-    t.point[1] = t.point[1].add(origin)
+    t.point[0] = t.point[0].plus(origin)
+    t.point[1] = t.point[1].plus(origin)
     t
 }
 
 /// The side of a line on which the two points `p` and `q` lie further out.
-@inline
+@inline(always)
 fn side_gap(n: math.Vec2, p: math.Vec2, q: math.Vec2) -> (math.Vec2, f32) {
-    let s1 = p.dot(n)
-    let s2 = q.dot(n)
+    let s1 = p.dotted(n)
+    let s2 = q.dotted(n)
     let above = physics.least(s1, s2)
     let below = physics.least(-s1, -s2)
-    if above > below { (n, above) } else { (n.neg(), below) }
+    if above > below { (n, above) } else { (n.negated(), below) }
 }
 
 /// Clips the line `p`-`q` to the length of a reference line that starts at `base`.
@@ -146,8 +146,8 @@ fn clip_round(
     } else if fq > length && fp < length {
         cq = mix(q, p, (fq - length) / (fq - fp))
     }
-    let sp = cp.sub(base).dot(n)
-    let sq = cq.sub(base).dot(n)
+    let sp = cp.minus(base).dotted(n)
+    let sq = cq.minus(base).dotted(n)
     if sp > dist + physics.SLOP && sq > dist + physics.SLOP { return Touch {} }
     let t = Touch { normal: n, n: 2 }
     t.point[0] = along(cp, 0.5 * (r1 - r2 - sp), n)
@@ -164,13 +164,13 @@ fn clip_round(
 struct Nearest { a: math.Vec2, b: math.Vec2, f1: f32, f2: f32, dd: f32 }
 
 fn nearest_lines(p1: math.Vec2, q1: math.Vec2, p2: math.Vec2, q2: math.Vec2) -> Nearest {
-    let d1 = q1.sub(p1)
-    let d2 = q2.sub(p2)
-    let r = p1.sub(p2)
-    let dd1 = d1.dot(d1)
-    let dd2 = d2.dot(d2)
-    let rd1 = r.dot(d1)
-    let rd2 = r.dot(d2)
+    let d1 = q1.minus(p1)
+    let d2 = q2.minus(p2)
+    let r = p1.minus(p2)
+    let dd1 = d1.dotted(d1)
+    let dd2 = d2.dotted(d2)
+    let rd1 = r.dotted(d1)
+    let rd2 = r.dotted(d2)
     let f1: f32 = 0.0
     let f2: f32 = 0.0
     let tiny: f32 = 1.4210855e-14
@@ -178,7 +178,7 @@ fn nearest_lines(p1: math.Vec2, q1: math.Vec2, p2: math.Vec2, q2: math.Vec2) -> 
         if dd1 >= tiny { f1 = physics.within(-rd1 / dd1, 0.0, 1.0) }
         if dd2 >= tiny { f2 = physics.within(rd2 / dd2, 0.0, 1.0) }
     } else {
-        let d12 = d1.dot(d2)
+        let d12 = d1.dotted(d2)
         let den = dd1 * dd2 - d12 * d12
         if den != 0.0 { f1 = physics.within((d12 * rd2 - rd1 * dd2) / den, 0.0, 1.0) }
         f2 = (d12 * f1 + rd2) / dd2
@@ -197,7 +197,7 @@ fn nearest_lines(p1: math.Vec2, q1: math.Vec2, p2: math.Vec2, q2: math.Vec2) -> 
 
 /// A line as a polygon with two sides.
 fn line_polygon(a: math.Vec2, b: math.Vec2, radius: f32) -> Polygon {
-    let n = right_of(unit(b.sub(a)))
+    let n = right_of(unit(b.minus(a)))
     Polygon {
         vx: [a.x, b.x, b.x, b.x, b.x, b.x, b.x, b.x], vy: [a.y, b.y, b.y, b.y, b.y, b.y, b.y, b.y],
         nx: [n.x, -n.x, -n.x, -n.x, -n.x, -n.x, -n.x, -n.x], ny: [n.y, -n.y, -n.y, -n.y, -n.y, -n.y, -n.y, -n.y],
@@ -205,7 +205,7 @@ fn line_polygon(a: math.Vec2, b: math.Vec2, radius: f32) -> Polygon {
     }
 }
 
-@inline
+@inline(always)
 fn Polygon.moved(p: Polygon, at: Pose) -> Polygon {
     let c = std.simd.f32x8.splat(at.q.c)
     let s = std.simd.f32x8.splat(at.q.s)
@@ -240,7 +240,7 @@ fn widest_edge(a: Polygon, b: Polygon) -> (u32, f32) {
 }
 
 /// The edge of `p` that faces most against `d`.
-@inline
+@inline(always)
 fn facing_edge(p: Polygon, d: math.Vec2) -> u32 {
     let s = std.simd.f32x8.from_array(p.nx) * std.simd.f32x8.splat(d.x) + std.simd.f32x8.from_array(p.ny) * std.simd.f32x8.splat(d.y)
     let which = (s == std.simd.f32x8.splat(s.reduce_min())).bitmask().trailing_zeros()
@@ -251,8 +251,8 @@ fn facing_edge(p: Polygon, d: math.Vec2) -> u32 {
 fn touch_polygons(a_in: Polygon, b_in: Polygon, at: Pose) -> Touch {
     // Work near the origin to lose less to rounding.
     let origin = a_in.corner(0)
-    let a = a_in.moved(Pose { p: origin.neg() })
-    let b = b_in.moved(Pose { p: at.p.sub(origin), q: at.q })
+    let a = a_in.moved(Pose { p: origin.negated() })
+    let b = b_in.moved(Pose { p: at.p.minus(origin), q: at.q })
     let radius = a.radius + b.radius
     let (ea, sa) = widest_edge(a, b)
     if sa > physics.SPECULATIVE + radius { return Touch {} }
@@ -279,14 +279,14 @@ fn touch_polygons(a_in: Polygon, b_in: Polygon, at: Pose) -> Touch {
             let ib = if near.f2 == 0.0 { i21 } else { i22 }
             let va = a.corner(ia)
             let vb = b.corner(ib)
-            let n = vb.sub(va).scale(1.0 / dist)
+            let n = vb.minus(va).times(1.0 / dist)
             t = one_touch(n, along(va, a.radius, n), along(vb, -b.radius, n), dist - radius, touch_id(ia, ib))
         }
     } else {
         t = clip_edges(a, b, i11, i12, i21, i22, flip)
     }
-    t.point[0] = t.point[0].add(origin)
-    t.point[1] = t.point[1].add(origin)
+    t.point[0] = t.point[0].plus(origin)
+    t.point[1] = t.point[1].plus(origin)
     t
 }
 
@@ -299,7 +299,7 @@ fn clip_edges(a: Polygon, b: Polygon, i11: u64, i12: u64, i21: u64, i22: u64, fl
         if t.n == 0 { return t }
         // Keep the order of the points the same whichever side is the reference.
         Touch {
-            normal: n.neg(), point: [t.point[1], t.point[0]], gap: [t.gap[1], t.gap[0]], id: [t.id[1], t.id[0]], n: 2,
+            normal: n.negated(), point: [t.point[1], t.point[0]], gap: [t.gap[1], t.gap[0]], id: [t.id[1], t.id[0]], n: 2,
         }
     } else {
         clip_lines(a.corner(i11), a.corner(i12), b.corner(i21), b.corner(i22), a.normal(i11), a.radius, b.radius,
@@ -312,16 +312,16 @@ fn clip_lines(
     a1: math.Vec2, a2: math.Vec2, b1: math.Vec2, b2: math.Vec2, n: math.Vec2, ra: f32, rb: f32, id1: u32, id2: u32,
 ) -> Touch {
     let tangent = left_of(n)
-    let upper1 = a2.sub(a1).dot(tangent)
+    let upper1 = a2.minus(a1).dotted(tangent)
     // Both go counterclockwise, so the edges run against each other.
-    let upper2 = b1.sub(a1).dot(tangent)
-    let lower2 = b2.sub(a1).dot(tangent)
+    let upper2 = b1.minus(a1).dotted(tangent)
+    let lower2 = b2.minus(a1).dotted(tangent)
     if upper2 < 0.0 || upper1 < lower2 { return Touch {} }
     let is_long = upper2 - lower2 > 1.1920929e-7
     let lower = if lower2 < 0.0 && is_long { mix(b2, b1, (0.0 - lower2) / (upper2 - lower2)) } else { b2 }
     let upper = if upper2 > upper1 && is_long { mix(b2, b1, (upper1 - lower2) / (upper2 - lower2)) } else { b1 }
-    let sl = lower.sub(a1).dot(n)
-    let su = upper.sub(a1).dot(n)
+    let sl = lower.minus(a1).dotted(n)
+    let su = upper.minus(a1).dotted(n)
     let radius = ra + rb
     Touch {
         normal: n, n: 2,
@@ -333,21 +333,21 @@ fn clip_lines(
 
 /// A chain link against a circle: one-sided, and each direction belongs to one link only.
 fn touch_link_circle(before: math.Vec2, p1: math.Vec2, p2: math.Vec2, after: math.Vec2, pb: math.Vec2, rb: f32) -> Touch {
-    let e = p2.sub(p1)
-    if right_of(e).dot(pb.sub(p1)) < 0.0 { return Touch {} }
-    let u = e.dot(p2.sub(pb))
-    let v = e.dot(pb.sub(p1))
+    let e = p2.minus(p1)
+    if right_of(e).dotted(pb.minus(p1)) < 0.0 { return Touch {} }
+    let u = e.dotted(p2.minus(pb))
+    let v = e.dotted(pb.minus(p1))
     let pa = p1
     if v <= 0.0 {
         // Behind the first point: the link before has it, unless it is past its end.
-        if p1.sub(before).dot(pb.sub(p1)) <= 0.0 { return Touch {} }
+        if p1.minus(before).dotted(pb.minus(p1)) <= 0.0 { return Touch {} }
     } else if u <= 0.0 {
-        if after.sub(p2).dot(pb.sub(p2)) > 0.0 { return Touch {} }
+        if after.minus(p2).dotted(pb.minus(p2)) > 0.0 { return Touch {} }
         pa = p2
     } else {
-        pa = p1.scale(u).add(p2.scale(v)).scale(1.0 / e.dot(e))
+        pa = p1.times(u).plus(p2.times(v)).times(1.0 / e.dotted(e))
     }
-    let d = pb.sub(pa)
+    let d = pb.minus(pa)
     let gap = norm(d) - rb
     if gap > physics.SPECULATIVE { return Touch {} }
     let n = unit(d)
@@ -363,7 +363,7 @@ struct Bends { edge: math.Vec2, n0: math.Vec2, n2: math.Vec2, out1: bool, out2: 
 
 /// Whether a normal belongs to this link, to a neighbour, or should be the link's own.
 fn Bends.judge(k: Bends, n: math.Vec2) -> Verdict {
-    if n.dot(k.edge) <= 0.0 {
+    if n.dotted(k.edge) <= 0.0 {
         if !k.out1 { return .Snap }
         if cross(n, k.n0) > 0.01 { .Skip } else { .Admit }
     } else {
@@ -377,7 +377,7 @@ fn deepest(b: Polygon, n: math.Vec2, p: math.Vec2) -> (u64, f32) {
     let best: u64 = 0
     let gap = std.f32.MAX
     for i in 0..b.len() {
-        let s = n.dot(b.corner(i).sub(p))
+        let s = n.dotted(b.corner(i).minus(p))
         if s < gap {
             gap = s
             best = i
@@ -392,16 +392,16 @@ fn touch_link_polygon(before: math.Vec2, p1: math.Vec2, p2: math.Vec2, after: ma
     let b = b_in.moved(at)
     let count = b.len()
     let radius = b.radius
-    let edge = unit(p2.sub(p1))
-    let edge0 = unit(p1.sub(before))
-    let edge2 = unit(after.sub(p2))
+    let edge = unit(p2.minus(p1))
+    let edge0 = unit(p1.minus(before))
+    let edge2 = unit(after.minus(p2))
     let k = Bends {
         edge: edge, n0: right_of(edge0), n2: right_of(edge2), out1: cross(edge0, edge) >= 0.01, out2: cross(edge, edge2) >= 0.01,
     }
     let n1 = right_of(edge)
-    let is_behind = n1.dot(b.center.sub(p1)) < 0.0
-    let is_behind0 = !k.out1 || k.n0.dot(b.center.sub(p1)) < 0.0
-    let is_behind2 = !k.out2 || k.n2.dot(b.center.sub(p2)) < 0.0
+    let is_behind = n1.dotted(b.center.minus(p1)) < 0.0
+    let is_behind0 = !k.out1 || k.n0.dotted(b.center.minus(p1)) < 0.0
+    let is_behind2 = !k.out2 || k.n2.dotted(b.center.minus(p2)) < 0.0
     if is_behind && is_behind0 && is_behind2 { return Touch {} }
     let g = distance(Outline.line(p1, p2, 0.0), b.outline(), Pose {})
     if g.distance > radius + physics.SPECULATIVE { return Touch {} }
@@ -413,7 +413,7 @@ fn touch_link_polygon(before: math.Vec2, p1: math.Vec2, p2: math.Vec2, after: ma
     if !is_behind && g.distance > 0.1 * physics.SLOP {
         if g.n == 1 {
             // Corner to corner.
-            let n = unit(g.b.sub(g.a))
+            let n = unit(g.b.minus(g.a))
             match k.judge(n) {
                 .Skip => return Touch {}
                 .Admit => {
@@ -424,16 +424,16 @@ fn touch_link_polygon(before: math.Vec2, p1: math.Vec2, p2: math.Vec2, after: ma
             }
         } else if g.ia[0] == g.ia[1] {
             // A corner of the link against an edge of the polygon.
-            let d = g.a.sub(g.b)
-            let i = if d.dot(b.normal(g.ib[0].to_u64())) > d.dot(b.normal(g.ib[1].to_u64())) { g.ib[0].to_u64() } else { g.ib[1].to_u64() }
-            match k.judge(b.normal(i).neg()) {
+            let d = g.a.minus(g.b)
+            let i = if d.dotted(b.normal(g.ib[0].to_u64())) > d.dotted(b.normal(g.ib[1].to_u64())) { g.ib[0].to_u64() } else { g.ib[1].to_u64() }
+            match k.judge(b.normal(i).negated()) {
                 .Skip => return Touch {}
                 .Admit => return link_on_edge(b, i, p1, p2, n0, n1, n2)
                 .Snap => { side = i }
             }
         } else {
-            let d1 = n1.dot(b.corner(g.ib[0].to_u64()).sub(p1))
-            let d2 = n1.dot(b.corner(g.ib[1].to_u64()).sub(p2))
+            let d1 = n1.dotted(b.corner(g.ib[0].to_u64()).minus(p1))
+            let d2 = n1.dotted(b.corner(g.ib[1].to_u64()).minus(p2))
             corner = if d1 < d2 { g.ib[0].to_u64() } else { g.ib[1].to_u64() }
         }
     } else {
@@ -458,8 +458,8 @@ fn touch_link_polygon(before: math.Vec2, p1: math.Vec2, p2: math.Vec2, after: ma
         let reference = none
         for i in 0..count {
             let n = b.normal(i)
-            if !(k.judge(n.neg()) is .Admit) { continue }
-            let s = physics.least(n.dot(p2.sub(b.corner(i))), n.dot(p1.sub(b.corner(i))))
+            if !(k.judge(n.negated()) is .Admit) { continue }
+            let s = physics.least(n.dotted(p2.minus(b.corner(i))), n.dotted(p1.minus(b.corner(i))))
             if s > polygon_gap {
                 polygon_gap = s
                 reference = i
@@ -473,7 +473,7 @@ fn touch_link_polygon(before: math.Vec2, p1: math.Vec2, p2: math.Vec2, after: ma
     let i1 = side
     if i1 == none {
         let back = if corner > 0 { corner - 1 } else { count - 1 }
-        i1 = if n1.dot(b.normal(back)) < n1.dot(b.normal(corner)) { back } else { corner }
+        i1 = if n1.dotted(b.normal(back)) < n1.dotted(b.normal(corner)) { back } else { corner }
     }
     let i2 = if i1 + 1 < count { i1 + 1 } else { 0u64 }
     clip_lines(p1, p2, b.corner(i1), b.corner(i2), n1, 0.0, radius, touch_id(0, i2), touch_id(1, i1))
@@ -484,9 +484,9 @@ fn link_on_edge(b: Polygon, i: u64, p1: math.Vec2, p2: math.Vec2, n0: math.Vec2,
     let j = if i + 1 < b.len() { i + 1 } else { 0u64 }
     let n = b.normal(i)
     let v = b.corner(i)
-    let other = if n.dot(p1.sub(v)) < n.dot(p2.sub(v)) { n0 } else { n2 }
-    if other.dot(n) < n1.dot(n) { return Touch {} }
+    let other = if n.dotted(p1.minus(v)) < n.dotted(p2.minus(v)) { n0 } else { n2 }
+    if other.dotted(n) < n1.dotted(n) { return Touch {} }
     let t = clip_lines(v, b.corner(j), p1, p2, n, b.radius, 0.0, touch_id(i, 1), touch_id(j, 0))
-    if t.n == 2 { t.normal = n.neg() }
+    if t.n == 2 { t.normal = n.negated() }
     t
 }

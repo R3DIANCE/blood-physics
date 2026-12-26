@@ -1,0 +1,148 @@
+/// `Relay`: many short stages of work, one after the other, each shared by whichever threads are
+/// there. Thread 0 leads and would do everything alone if no other came, so nobody ever waits for
+/// a thread that has not started.
+///
+/// The way threads claim work, from a place of their own outwards, follows Box2D by Erin Catto
+/// (MIT); see THIRD_PARTY.md.
+namespace physics
+
+/// The units `first..first + count` may be worked on in any order and side by side.
+@derive(Copy)
+pub struct Stage {
+    pub first: u64
+    pub count: u64
+}
+
+/// One unit of one stage to do.
+@derive(Copy)
+pub struct Turn {
+    pub stage: u64
+    pub unit: u64
+}
+
+pub struct Relay {
+    priv workers: u64
+    priv base: u64
+    /// The stage that is open, counted from `base + 1`.
+    priv open: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// How many of its units are finished.
+    priv done: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+/// One thread's place in a relay.
+pub struct Runner {
+    priv me: u64
+    /// Stages this thread has begun.
+    priv begun: u64
+    priv seen: u64
+    priv way: Way
+    priv home: u64
+    priv at: u64
+    priv mine: u64
+}
+
+@derive(Copy, Eq)
+priv enum Way { Wait, Up, Down }
+
+/// How often a thread looks before it takes the wait for a long one, about a millisecond.
+priv const LOOKS: u64 = 2_000_000
+priv const NO_STAGE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A relay for threads `0..workers`. No claim may be above `base`; afterwards none is above `base`
+/// plus the number of stages, so that the next relay counts on from there and nothing is cleared.
+pub fn Relay.new(workers: u64, base: u64) -> Relay {
+    Relay { workers: workers, base: base, open: .new(std.sync.Atomic.new(base)), done: .new(std.sync.Atomic.new(0u64)) }
+}
+
+pub fn Relay.join(r: Relay, me: u64) -> Runner { Runner { me: me, begun: 0, seen: r.base, way: .Wait, home: 0, at: 0, mine: 0 } }
+
+/// The next unit for this thread, once the last one it got is done. `.None` when all is done, or
+/// when the others will do the rest. `stages` and `claims`, one number for each unit, are the same
+/// for every thread and call.
+pub fn Relay.turn(r: Relay, mut k: Runner, stages: [Stage], claims: [std.sync.Atomic<u64>]) -> Option<Turn> {
+    loop {
+        if k.way is .Wait {
+            if k.me == 0 {
+                if k.begun == stages.len() {
+                    r.open.value.store(NO_STAGE, .Release)
+                    return .None
+                }
+                let stage = stages[k.begun]
+                k.begun += 1
+                // Nothing to share: the others do not hear of it.
+                if stage.count == 1 { return .Some(Turn { stage: k.begun - 1, unit: stage.first }) }
+                if stage.count == 0 { continue }
+                r.done.value.store(0, .Relaxed)
+                r.open.value.store(r.base + k.begun, .Release)
+            } else {
+                let mark = r.wait_open(k.seen)
+                if mark == NO_STAGE { return .None }
+                k.seen = mark
+                k.begun = mark - r.base
+                k.home = stages[k.begun - 1].count * k.me / r.workers
+            }
+            k.way = .Up
+            k.at = k.home
+            k.mine = 0
+        }
+        // From a place of its own on, until another thread's units, then those before it. In the
+        // next stage of the kind it does the same units again and finds them in its cache.
+        let stage = stages[k.begun - 1]
+        let mark = r.base + k.begun
+        if k.way is .Up {
+            if k.at < stage.count && claim(claims[stage.first + k.at], mark) {
+                k.at += 1
+                k.mine += 1
+                return .Some(Turn { stage: k.begun - 1, unit: stage.first + k.at - 1 })
+            }
+            k.way = .Down
+            k.at = k.home
+        }
+        if k.at > 0 && claim(claims[stage.first + k.at - 1], mark) {
+            k.at -= 1
+            k.mine += 1
+            return .Some(Turn { stage: k.begun - 1, unit: stage.first + k.at })
+        }
+        k.way = .Wait
+        if k.mine > 0 { let _ = r.done.value.fetch_add(k.mine, .AcqRel) }
+        if k.me == 0 { r.wait_done(stage.count) }
+    }
+}
+
+/// Whether the unit is this thread's in stage `mark`. A thread that is late finds a higher mark.
+@inline(always)
+priv fn claim(a: std.sync.Atomic<u64>, mark: u64) -> bool {
+    let old = a.load(.Relaxed)
+    if old >= mark { return false }
+    let (_, is_mine) = a.compare_exchange(old, mark, .AcqRel, .Relaxed)
+    is_mine
+}
+
+/// The stage that is open after stage `seen`. `NO_STAGE` also when that takes long: then the leader
+/// is busy with something that cannot be shared, or this thread's processor is wanted by others,
+/// and the leader gets by without it. To sleep until it is needed would cost more than it helps:
+/// Windows may take 15 ms to wake a thread.
+priv fn Relay.wait_open(r: Relay, seen: u64) -> u64 {
+    for _ in 0..LOOKS {
+        let x = r.open.value.load(.Acquire)
+        if x != seen { return x }
+    }
+    NO_STAGE
+}
+
+priv fn Relay.wait_done(r: Relay, count: u64) {
+    let looks: u64 = 0
+    while r.done.value.load(.Acquire) < count {
+        looks += 1
+        // More threads than processors: the one that is waited for may need this one.
+        if looks > 20 * LOOKS { rest_a_moment() }
+    }
+}
+
+/// Lets another thread of this processor run.
+@cold
+priv fn rest_a_moment() {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(1000)
+    std.sync.WaitFlag.close(move flag)
+}

@@ -248,7 +248,7 @@ pub struct World {
     priv sensors: Vec<Sensor>
     priv late_ends: Vec<ShapePair>
     priv late_sensor_ends: Vec<ShapePair>
-    priv states: Vec<Slot>
+    priv states: Vec<[f32; 8]>
     priv drives: Vec<Drive>
     /// The island to split this step.
     priv split: u32
@@ -275,7 +275,7 @@ pub fn World.new(def: WorldDef) -> World {
     }
 }
 
-@inline
+@inline(always)
 fn tree_of(k: physics.Kind) -> u64 {
     match k {
         .Static => 0
@@ -312,7 +312,7 @@ pub fn World.add_body(mut w: World, def: BodyDef) -> physics.BodyId fails { phys
     physics.BodyId.of(w.body_slots, i)
 }
 
-@inline
+@inline(always)
 fn is_damping(x: f32) -> bool { x >= 0.0 && x <= physics.HUGE }
 
 /// Removes a body with its shapes, contacts and joints, and wakes what it touched. False when the
@@ -458,12 +458,12 @@ fn World.drop_contact(mut w: World, e: u32, is_late: bool) {
     }
 }
 
-@inline
+@inline(always)
 fn World.shape_pair(w: World, c: Contact) -> ShapePair {
     ShapePair { a: physics.ShapeId.of(w.shape_slots, c.shape_a), b: physics.ShapeId.of(w.shape_slots, c.shape_b) }
 }
 
-@inline
+@inline(always)
 fn World.mark_moved(mut w: World, i: u32) { w.trees[tree_of(w.net.nodes[w.shapes[i].body].kind)].refresh(w.shapes[i].leaf) }
 
 /// Wakes a body and its island, and gives them the full time before they may sleep again.
@@ -538,13 +538,13 @@ fn World.update_mass(mut w: World, b: u32) {
                 let m = w.shape_at(i).mass(s.density)
                 mass += m.mass
                 sum = along(sum, m.mass, m.center)
-                about += m.inertia + m.mass * m.center.dot(m.center)
+                about += m.inertia + m.mass * m.center.dotted(m.center)
             }
             i = s.next
         }
-        body.local = if mass > 0.0 { sum.scale(1.0 / mass) } else { math.Vec2.ZERO }
+        body.local = if mass > 0.0 { sum.times(1.0 / mass) } else { math.Vec2.ZERO }
         row.mass = mass
-        row.inertia = physics.most(about - mass * body.local.dot(body.local), 0.0)
+        row.inertia = physics.most(about - mass * body.local.dotted(body.local), 0.0)
     }
     let can_turn = (body.flags & FIXED_ROTATION) == 0 && row.inertia > 0.0
     body.inv = if kind is .Dynamic {
@@ -555,7 +555,7 @@ fn World.update_mass(mut w: World, b: u32) {
     let old = body.center
     body.center = body.pose.apply(body.local)
     // The speed of the material stays; the centre is somewhere else on it.
-    body.v = body.v.add(spin(body.w, body.center.sub(old)))
+    body.v = body.v.plus(spin(body.w, body.center.minus(old)))
     body.c0 = body.center
     body.q0 = body.pose.q
     body.least = physics.HUGE
@@ -600,15 +600,15 @@ pub fn World.body(w: World, id: physics.BodyId) -> Option<BodyView> {
     })
 }
 
-@inline
+@inline(always)
 pub fn World.has_body(w: World, id: physics.BodyId) -> bool { id.is_live(w.body_slots) }
 
 /// How many bodies may have moved in the last step, and with [[World.awake_body]] which.
-@inline
+@inline(always)
 pub fn World.awake_len(w: World) -> u64 { w.net.awake.len() }
 
 /// Awake body `i` of [[World.awake_len]]: the bodies whose picture needs an update.
-@inline
+@inline(always)
 pub fn World.awake_body(w: World, i: u64) -> physics.BodyId { physics.BodyId.of(w.body_slots, w.net.awake[i]) }
 
 /// What a shape is and belongs to.
@@ -722,7 +722,7 @@ pub fn World.set_velocity(mut w: World, id: physics.BodyId, velocity: math.Vec2,
 pub fn World.add_force(mut w: World, id: physics.BodyId, force: math.Vec2, torque: f32) -> bool {
     if !w.can_push(id, force, torque) { return false }
     let i = id.index()
-    w.bodies[i].force = w.bodies[i].force.add(force)
+    w.bodies[i].force = w.bodies[i].force.plus(force)
     w.bodies[i].torque += torque
     true
 }
@@ -730,7 +730,7 @@ pub fn World.add_force(mut w: World, id: physics.BodyId, force: math.Vec2, torqu
 /// Pushes at a world point until the end of the next step.
 pub fn World.add_force_at(mut w: World, id: physics.BodyId, force: math.Vec2, point: math.Vec2) -> bool {
     if !id.is_live(w.body_slots) || !is_sane(point) { return false }
-    w.add_force(id, force, cross(point.sub(w.bodies[id.index()].center), force))
+    w.add_force(id, force, cross(point.minus(w.bodies[id.index()].center), force))
 }
 
 /// Changes the velocity at once by `impulse` over the mass, in newton seconds.
@@ -744,7 +744,7 @@ pub fn World.add_impulse(mut w: World, id: physics.BodyId, impulse: math.Vec2, t
 
 pub fn World.add_impulse_at(mut w: World, id: physics.BodyId, impulse: math.Vec2, point: math.Vec2) -> bool {
     if !id.is_live(w.body_slots) || !is_sane(point) { return false }
-    w.add_impulse(id, impulse, cross(point.sub(w.bodies[id.index()].center), impulse))
+    w.add_impulse(id, impulse, cross(point.minus(w.bodies[id.index()].center), impulse))
 }
 
 fn World.can_push(mut w: World, id: physics.BodyId, push: math.Vec2, turn: f32) -> bool {
@@ -845,7 +845,7 @@ pub fn World.bytes(w: World) -> u64 {
     sum += w.shapes.cap() * std.mem.size_of<ShapeRow>() + w.boxes.cap() * std.mem.size_of<Aabb>()
     sum += w.rounds.bytes() + w.polygons.bytes() + w.links.bytes()
     sum += w.contacts.cap() * std.mem.size_of<Contact>() + w.joints.cap() * std.mem.size_of<Joint>()
-    sum += w.joint_steps.cap() * std.mem.size_of<JointStep>() + w.states.cap() * std.mem.size_of<Slot>() + w.drives.cap() * std.mem.size_of<Drive>()
+    sum += w.joint_steps.cap() * std.mem.size_of<JointStep>() + w.states.cap() * 32 + w.drives.cap() * std.mem.size_of<Drive>()
     sum += w.blocks.cap() * std.mem.size_of<Block>()
     sum += w.duos.cap() * 8 + (w.keys.cap() + w.spare_keys.cap()) * 8 + (w.found.cap() + w.gone.cap() + w.changed.cap() + w.fast.cap()) * 4 + w.seen.cap() * 8
     sum += (w.events.begins.cap() + w.events.ends.cap() + w.late_ends.cap() + w.late_sensor_ends.cap()) * 16

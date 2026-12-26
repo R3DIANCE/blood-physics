@@ -12,7 +12,8 @@ fn hull_of(mut w: physics3.World, points: Vec<math.Vec3>) -> physics3.Shape {
     physics3.sphere(0.1)
 }
 
-fn run3(move words: Vec<f32>, steps: u64, every: u64) -> str {
+fn run3(move words: Vec<f32>, steps: u64, every: u64, threads: u64) -> str needs { std.tasks.Tasks } {
+    let crew = physics3.Crew.new(threads)
     let t = Tape { words: move words, at: 0 }
     let def = physics3.WorldDef { gravity: t.v3() }
     def.substeps = t.next().to_u32()
@@ -101,7 +102,7 @@ fn run3(move words: Vec<f32>, steps: u64, every: u64) -> str {
                     if w.body(b) is .Some(v) { out = "${out}${v.pose.p.x} ${v.pose.p.y} ${v.pose.p.z} ${v.pose.q.x} ${v.pose.q.y} ${v.pose.q.z} ${v.pose.q.w} ${v.velocity.x} ${v.velocity.y} ${v.velocity.z} ${v.spin.x} ${v.spin.y} ${v.spin.z}\n" }
                 }
             }
-            if k < steps { let _ = w.step(TICK) }
+            if k < steps { let _ = w.step_with(mut crew, TICK) }
         }
         for r in rays {
             match w.ray_cast(r.from, r.to, physics.Lens {}) {
@@ -116,12 +117,12 @@ fn run3(move words: Vec<f32>, steps: u64, every: u64) -> str {
     for k in 0..steps {
         if k == steps / 2 { allocs = std.perf.heap_allocs() }
         let t0 = std.perf.now_ns()
-        let _ = w.step(TICK)
+        let _ = w.step_with(mut crew, TICK)
         ns[k] = std.perf.now_ns() - t0
     }
     allocs = std.perf.heap_allocs() - allocs
     let c = w.counts()
-    out = "${times(move ns)} bodies ${c.bodies} awake ${c.awake_bodies} contacts ${c.contacts} touching ${c.touching} joints ${c.joints} recycled ${c.recycled} overflow ${c.overflow} bytes ${w.bytes()} allocs ${allocs}"
+    out = "${times(move ns)} bodies ${c.bodies} awake ${c.awake_bodies} contacts ${c.contacts} touching ${c.touching} joints ${c.joints} recycled ${c.recycled} overflow ${c.overflow} bytes ${w.bytes() + crew.bytes()} hash ${w.fingerprint()} allocs ${allocs}"
     if rays.len() > 0 {
         let hits: u64 = 0
         let t0 = std.perf.now_ns()

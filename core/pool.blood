@@ -24,7 +24,7 @@ pub fn Pool.put<T: Copy>(mut p: Pool<T>, move x: T) -> u32 {
 pub fn Pool.give<T>(mut p: Pool<T>, i: u32) { p.free.push(i) }
 
 /// How many values are stored.
-@inline
+@inline(always)
 pub fn Pool.live<T>(p: Pool<T>) -> u64 { p.items.len() - p.free.len() }
 
 pub fn Pool.bytes<T>(p: Pool<T>) -> u64 { p.items.cap() * std.mem.size_of<T>() + p.free.cap() * 4 }

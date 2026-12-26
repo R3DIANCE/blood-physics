@@ -43,7 +43,7 @@ pub fn atan2(y: f32, x: f32) -> f32 {
 }
 
 /// `a` moved into minus pi to pi, for angles at most a turn outside.
-@inline
+@inline(always)
 pub fn unwind(a: f32) -> f32 {
     if a < -3.14159265 { a + 6.28318531 } else if a > 3.14159265 { a - 6.28318531 } else { a }
 }

@@ -71,7 +71,7 @@ fn sphere_mass(center: math.Vec3, radius: f32, density: f32) -> Mass {
 }
 
 fn capsule_mass(a: math.Vec3, b: math.Vec3, radius: f32, density: f32) -> Mass {
-    let length = norm(b.sub(a))
+    let length = norm(b.minus(a))
     let rr = radius * radius
     let tube = density * 3.14159265 * rr * length
     let ball = density * 4.18879020 * rr * radius
@@ -79,7 +79,7 @@ fn capsule_mass(a: math.Vec3, b: math.Vec3, radius: f32, density: f32) -> Mass {
     let axial = tube * 0.5 * rr + ball * 0.4 * rr
     let h = 0.5 * length
     let side = tube * (length * length / 12.0 + 0.25 * rr) + ball * (0.4 * rr + h * h + 0.75 * h * radius)
-    let u = unit(b.sub(a))
+    let u = unit(b.minus(a))
     let d = axial - side
     Mass {
         mass: tube + ball, center: mix(a, b, 0.5),
@@ -91,7 +91,7 @@ fn capsule_mass(a: math.Vec3, b: math.Vec3, radius: f32, density: f32) -> Mass {
 }
 
 /// The tight box around a solid between `a` and `b` with a radius.
-@inline
+@inline(always)
 fn line_bounds(a: math.Vec3, b: math.Vec3, radius: f32) -> Aabb { Aabb { lo: low(a, b), hi: high(a, b) }.grow(radius) }
 
 @inline
@@ -112,16 +112,16 @@ fn hull_bounds(h: Hull, at: Pose) -> Aabb {
         lo[a] = least
         hi[a] = most
     }
-    Aabb { lo: vec(lo[0], lo[1], lo[2]).add(at.p), hi: vec(hi[0], hi[1], hi[2]).add(at.p) }
+    Aabb { lo: vec(lo[0], lo[1], lo[2]).plus(at.p), hi: vec(hi[0], hi[1], hi[2]).plus(at.p) }
 }
 
 /// The point of the line from `a` to `b` closest to `v`.
-@inline
+@inline(always)
 fn nearest_on(a: math.Vec3, b: math.Vec3, v: math.Vec3) -> math.Vec3 {
-    let e = b.sub(a)
-    let ee = e.dot(e)
+    let e = b.minus(a)
+    let ee = e.dotted(e)
     if ee <= 0.0 { return a }
-    along(a, physics.within(v.sub(a).dot(e) / ee, 0.0, 1.0), e)
+    along(a, physics.within(v.minus(a).dotted(e) / ee, 0.0, 1.0), e)
 }
 
 /// The middle of the shape, and how far its surface is from there at least and from `from` at most.
@@ -129,7 +129,7 @@ fn nearest_on(a: math.Vec3, b: math.Vec3, v: math.Vec3) -> math.Vec3 {
 struct Extent { center: math.Vec3, least: f32, most: f32 }
 
 fn round_extent(r: Round, from: math.Vec3) -> Extent {
-    Extent { center: mix(r.a, r.b, 0.5), least: r.radius, most: physics.most(norm(r.a.sub(from)), norm(r.b.sub(from))) + r.radius }
+    Extent { center: mix(r.a, r.b, 0.5), least: r.radius, most: physics.most(norm(r.a.minus(from)), norm(r.b.minus(from))) + r.radius }
 }
 
 fn Hull.extent(h: Hull, from: math.Vec3) -> Extent {

@@ -32,8 +32,8 @@ struct EdgeEight {
 struct Plane { n: math.Vec3, d: f32 }
 
 /// How far `v` is outside the plane.
-@inline
-fn Plane.gap(p: Plane, v: math.Vec3) -> f32 { p.n.dot(v) - p.d }
+@inline(always)
+fn Plane.gap(p: Plane, v: math.Vec3) -> f32 { p.n.dotted(v) - p.d }
 
 /// An edge as seen from one of its two faces, counterclockwise. The other half of edge `i` is
 /// `i ^ 1`.
@@ -79,14 +79,14 @@ pub fn Hull.new(points: [math.Vec3]) -> Hull fails { physics.Refused } {
     fail .BadShape
 }
 
-@inline
+@inline(always)
 pub fn Hull.corner_count(h: Hull) -> u64 { h.points.len() }
-@inline
+@inline(always)
 pub fn Hull.corner(h: Hull, i: u64) -> math.Vec3 { h.points[i] }
-@inline
+@inline(always)
 pub fn Hull.face_count(h: Hull) -> u64 { h.planes.len() }
 /// The outward normal of face `i`.
-@inline
+@inline(always)
 pub fn Hull.normal(h: Hull, i: u64) -> math.Vec3 { h.planes[i].n }
 
 /// The corners of face `i`, counterclockwise from outside.
@@ -176,15 +176,15 @@ fn box_hull(half: math.Vec3, at: Pose) -> Hull fails { physics.Refused } {
 /// A vector in double precision: slivers between nearly flat faces need it.
 @derive(Copy)
 struct Fine { x: f64, y: f64, z: f64 }
-@inline
+@inline(always)
 fn Fine.of(v: math.Vec3) -> Fine { Fine { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
-@inline
+@inline(always)
 fn Fine.sub(a: Fine, b: Fine) -> Fine { Fine { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
-@inline
+@inline(always)
 fn Fine.dot(a: Fine, b: Fine) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
-@inline
+@inline(always)
 fn Fine.cross(a: Fine, b: Fine) -> Fine { Fine { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
-@inline
+@inline(always)
 fn Fine.size(a: Fine) -> f64 { a.dot(a).sqrt() }
 
 /// A triangle while the hull grows.
@@ -209,7 +209,7 @@ fn tri(ps: Vec<Fine>, a: u32, b: u32, c: u32) -> Tri {
     Tri { a: a, b: b, c: c, n: u, d: u.dot(ps[a]), area: area }
 }
 
-@inline
+@inline(always)
 fn Tri.gap(t: Tri, v: Fine) -> f64 { t.n.dot(v) - t.d }
 
 /// The triangle that has the edge from `a` to `b`.

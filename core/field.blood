@@ -1,0 +1,85 @@
+/// Where a solver keeps what it changes about the bodies: rows of eight numbers, either plain ones
+/// that belong to one thread or cells that several threads may reach.
+namespace physics
+
+/// `rows` holds the numbers of [[Alone]]; with a [[Window]] it is empty.
+pub trait Field {
+    fn row(f: Self, rows: [[f32; 8]], i: u64) -> simd<f32, 8>;
+    fn set_row(f: Self, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>);
+    /// The first six numbers, and zeros.
+    fn row6(f: Self, rows: [[f32; 8]], i: u64) -> simd<f32, 8>;
+    /// Writes the first six numbers. What the last two become is open.
+    fn set_row6(f: Self, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>);
+    /// Writes the first four numbers. The last four must be those that are there already.
+    fn set_row4(f: Self, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>);
+}
+
+/// One thread has all the rows.
+@derive(Copy)
+pub struct Alone {}
+
+impl Field for Alone {
+    @inline(always)
+    fn row(_: Alone, rows: [[f32; 8]], i: u64) -> simd<f32, 8> { load(rows[i]) }
+    @inline(always)
+    fn set_row(_: Alone, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>) { rows[i] = store(v) }
+    @inline(always)
+    fn row6(_: Alone, rows: [[f32; 8]], i: u64) -> simd<f32, 8> { load(rows[i]) }
+    @inline(always)
+    fn set_row6(_: Alone, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>) { rows[i] = store(v) }
+    @inline(always)
+    fn set_row4(_: Alone, mut rows: [[f32; 8]], i: u64, v: simd<f32, 8>) { rows[i] = store(v) }
+}
+
+/// Rows for many threads, four cells of two numbers each. Contacts and joints of one colour share no
+/// body that moves, so no two threads want different things from a row; the atomic cells make that
+/// safe without the compiler having to know. They are read and written in no particular order,
+/// which costs hardly more than plain memory: the stages in [[relay]] keep threads in step.
+@derive(Copy)
+pub struct Window { pub cells: [std.sync.Atomic<u64>] }
+
+@inline(always)
+priv fn pair(x: f32, y: f32) -> u64 { x.to_bits().to_u64() | (y.to_bits().to_u64() << 32) }
+@inline(always)
+priv fn low_of(x: u64) -> f32 { std.f32.from_bits((x & 0xFFFF_FFFF).to_u32()) }
+@inline(always)
+priv fn high_of(x: u64) -> f32 { std.f32.from_bits((x >> 32).to_u32()) }
+
+impl Field for Window {
+    @inline(always)
+    fn row(f: Window, _: [[f32; 8]], i: u64) -> simd<f32, 8> {
+        let a = f.cells[4 * i].load(.Relaxed)
+        let b = f.cells[4 * i + 1].load(.Relaxed)
+        let c = f.cells[4 * i + 2].load(.Relaxed)
+        let d = f.cells[4 * i + 3].load(.Relaxed)
+        load([low_of(a), high_of(a), low_of(b), high_of(b), low_of(c), high_of(c), low_of(d), high_of(d)])
+    }
+    @inline(always)
+    fn set_row(f: Window, mut _: [[f32; 8]], i: u64, v: simd<f32, 8>) {
+        let x = store(v)
+        f.cells[4 * i].store(pair(x[0], x[1]), .Relaxed)
+        f.cells[4 * i + 1].store(pair(x[2], x[3]), .Relaxed)
+        f.cells[4 * i + 2].store(pair(x[4], x[5]), .Relaxed)
+        f.cells[4 * i + 3].store(pair(x[6], x[7]), .Relaxed)
+    }
+    @inline(always)
+    fn row6(f: Window, _: [[f32; 8]], i: u64) -> simd<f32, 8> {
+        let a = f.cells[4 * i].load(.Relaxed)
+        let b = f.cells[4 * i + 1].load(.Relaxed)
+        let c = f.cells[4 * i + 2].load(.Relaxed)
+        load([low_of(a), high_of(a), low_of(b), high_of(b), low_of(c), high_of(c), 0.0, 0.0])
+    }
+    @inline(always)
+    fn set_row6(f: Window, mut _: [[f32; 8]], i: u64, v: simd<f32, 8>) {
+        let x = store(v)
+        f.cells[4 * i].store(pair(x[0], x[1]), .Relaxed)
+        f.cells[4 * i + 1].store(pair(x[2], x[3]), .Relaxed)
+        f.cells[4 * i + 2].store(pair(x[4], x[5]), .Relaxed)
+    }
+    @inline(always)
+    fn set_row4(f: Window, mut _: [[f32; 8]], i: u64, v: simd<f32, 8>) {
+        let x = store(v)
+        f.cells[4 * i].store(pair(x[0], x[1]), .Relaxed)
+        f.cells[4 * i + 1].store(pair(x[2], x[3]), .Relaxed)
+    }
+}

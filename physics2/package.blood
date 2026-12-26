@@ -5,6 +5,8 @@ Package {
     name: "physics2"
     version: "0.1.0"
     caps: []
+    // The tests of `step_with` need threads.
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "math", source: .Blood }
         Dep { name: "physics" }

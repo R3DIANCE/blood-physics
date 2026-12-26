@@ -40,26 +40,26 @@ pub struct JointId {
 }
 
 /// The slot number, below the number of bodies the world has ever held at once.
-@inline
+@inline(always)
 pub fn BodyId.index(h: BodyId) -> u32 { h.slot }
-@inline
+@inline(always)
 pub fn ShapeId.index(h: ShapeId) -> u32 { h.slot }
-@inline
+@inline(always)
 pub fn JointId.index(h: JointId) -> u32 { h.slot }
 
 /// For the worlds built on this package: the handle of a live slot.
-@inline
+@inline(always)
 pub fn BodyId.of(s: Slots, i: u32) -> BodyId { BodyId { slot: i, gen: s.gens[i] } }
-@inline
+@inline(always)
 pub fn ShapeId.of(s: Slots, i: u32) -> ShapeId { ShapeId { slot: i, gen: s.gens[i] } }
-@inline
+@inline(always)
 pub fn JointId.of(s: Slots, i: u32) -> JointId { JointId { slot: i, gen: s.gens[i] } }
 
-@inline
+@inline(always)
 pub fn BodyId.is_live(h: BodyId, s: Slots) -> bool { h.slot < s.gens.len() && s.gens[h.slot] == h.gen }
-@inline
+@inline(always)
 pub fn ShapeId.is_live(h: ShapeId, s: Slots) -> bool { h.slot < s.gens.len() && s.gens[h.slot] == h.gen }
-@inline
+@inline(always)
 pub fn JointId.is_live(h: JointId, s: Slots) -> bool { h.slot < s.gens.len() && s.gens[h.slot] == h.gen }
 
 /// The most slots of one kind.
@@ -75,14 +75,14 @@ pub struct Slots {
 pub fn Slots.new() -> Slots { Slots { gens: [], free: [] } }
 
 /// How many slots are in use.
-@inline
+@inline(always)
 pub fn Slots.live(s: Slots) -> u64 { s.gens.len() - s.free.len() }
 
 /// How many slots exist, in use or not.
-@inline
+@inline(always)
 pub fn Slots.len(s: Slots) -> u64 { s.gens.len() }
 
-@inline
+@inline(always)
 pub fn Slots.is_used(s: Slots, i: u32) -> bool { (s.gens[i] & 1) == 1 }
 
 /// Takes a slot. When the answer equals the old `len()`, it is a new one at the end.

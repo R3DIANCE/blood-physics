@@ -379,8 +379,11 @@ fn some_joint(k: u64) -> JointKind {
     }
 }
 
-/// A random world and random calls, driven by one seed. Returns the fingerprint.
-fn storm(seed: u64, steps: u64, checked: bool) -> (u64, str) {
+/// A random world and random calls, driven by one seed. Returns a fingerprint of all that happened.
+/// Without `workers` it is [[World.step]] that moves the world.
+fn storm(seed: u64, steps: u64, checked: bool, workers: u64) -> (u64, str) needs { std.tasks.Tasks } {
+    let crew = Crew.new(workers)
+    crew.least = 0
     let d = Dice { state: seed }
     let w = World.new(WorldDef {})
     let _ = ground(mut w, ShapeDef {})
@@ -403,7 +406,7 @@ fn storm(seed: u64, steps: u64, checked: bool) -> (u64, str) {
                                 3 => Shape.Polygon(some_polygon(mut d, 0.8, d.in(0.0, 0.1)))
                                 _ => segment(d.spot(1.0), d.spot(1.0).add(vec(2.5, 0.0)))
                             }
-                            let def = ShapeDef { is_sensor: d.below(10) == 0, surface: physics.Surface { restitution: d.in(0.0, 1.0), rolling_resistance: d.in(0.0, 0.2) }, filter: physics.Filter { group: d.below(3).to_i32() - 1 } }
+                            let def = ShapeDef { is_sensor: d.below(10) == 0, hit_events: d.below(3) == 0, surface: physics.Surface { restitution: d.in(0.0, 1.0), rolling_resistance: d.in(0.0, 0.2) }, filter: physics.Filter { group: d.below(3).to_i32() - 1 } }
                             shapes.push(add(mut w, b, s, def))
                         }
                         bodies.push(b)
@@ -448,8 +451,8 @@ fn storm(seed: u64, steps: u64, checked: bool) -> (u64, str) {
             }
         }
         if step % 200 > 100 && step % 2 == 0 { continue }
-        assert w.step(TICK)
-        print = print.rotate_left(5) ^ w.fingerprint()
+        assert if workers == 0 { w.step(TICK) } else { w.step_with(mut crew, TICK) }
+        print = print.rotate_left(5) ^ w.fingerprint() ^ print_of(w.events)
         let flaw = w.flaw()
         if flaw != "" { return (print, flaw) }
         if checked { w.check() }
@@ -463,18 +466,73 @@ fn storm(seed: u64, steps: u64, checked: bool) -> (u64, str) {
     (print, "")
 }
 
-test "random worlds stay whole and leave nothing behind" (seed: u64) {
-    let (_, flaw) = storm(seed, 700, true)
-    assert flaw == ""
+fn print_of(e: Events) -> u64 {
+    let print = e.begins.len() + 1000 * e.ends.len() + 1_000_000 * e.fell_asleep.len()
+    for h in e.hits { print = print.rotate_left(7) ^ h.speed.to_bits().to_u64() ^ h.a.index().to_u64() }
+    for s in e.begins { print = print.rotate_left(7) ^ s.a.index().to_u64() ^ (s.b.index().to_u64() << 32) }
+    print
 }
 
-test "the same calls give the same bits" {
-    let (a, _) = storm(3, 500, false)
-    let (b, _) = storm(3, 500, false)
-    let (c, _) = storm(4, 500, false)
-    assert a == b && a != c
-    // The same on every machine, in every build. Changes when the solver or the scene does.
-    assert a == 2692429771161970284
+test "random worlds stay whole and leave nothing behind" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let (_, flaw) = storm(seed, 700, true, seed % 4)
+        assert flaw == ""
+    }
+}
+
+test "the same calls give the same bits, on any number of threads" {
+    provide { std.tasks.PoolTasks } {
+        let (a, _) = storm(3, 500, false, 0)
+        let (b, _) = storm(3, 500, false, 0)
+        let (c, _) = storm(4, 500, false, 0)
+        assert a == b && a != c
+        for workers in [2u64, 3, 8] {
+            let (x, _) = storm(3, 500, false, workers)
+            let (y, _) = storm(4, 500, false, workers)
+            assert x == a && y == c
+        }
+        // The same on every machine, in every build. Changes when the solver or the scene does.
+        assert a == 13344324196017957893
+    }
+}
+
+/// A plate that carries many things and a roof from which many hang: more contacts and joints on one
+/// body than there are colours. Returns a fingerprint of all steps.
+fn crowd(workers: u64) -> u64 needs { std.tasks.Tasks } {
+    let crew = Crew.new(workers)
+    crew.least = 0
+    let w = World.new(WorldDef { can_sleep: false })
+    let _ = ground(mut w, ShapeDef {})
+    let plate = put(mut w, .Dynamic, 0.0, 1.0)
+    let _ = add(mut w, plate, box(20.0, 0.5), ShapeDef {})
+    for i in 0..120u64 {
+        let b = put(mut w, .Dynamic, (i % 60).to_f32() * 0.5 - 14.75, 1.8 + (i / 60).to_f32() * 0.5)
+        let _ = add(mut w, b, circle(0.24), ShapeDef {})
+    }
+    let roof = put(mut w, .Dynamic, 0.0, 12.0)
+    let _ = add(mut w, roof, box(20.0, 0.5), ShapeDef {})
+    for i in 0..40u64 {
+        let b = put(mut w, .Dynamic, i.to_f32() - 19.5, 11.0)
+        let _ = add(mut w, b, circle(0.24), ShapeDef {})
+        let at = view(w, b).pose
+        let _ = joined(mut w, w.joint_at(roof, b, at))
+    }
+    let print: u64 = 0
+    let most: u64 = 0
+    for _ in 0..90u64 {
+        assert if workers == 0 { w.step(TICK) } else { w.step_with(mut crew, TICK) }
+        print = print.rotate_left(5) ^ w.fingerprint()
+        if w.counts().overflow > most { most = w.counts().overflow }
+    }
+    assert most > 8 && w.net.joint_colors[physics.OVERFLOW].len() > 8
+    print
+}
+
+test "threads keep the order where the colours run out" {
+    provide { std.tasks.PoolTasks } {
+        let alone = crowd(0)
+        for workers in [2u64, 5, 8] { assert crowd(workers) == alone }
+    }
 }
 
 test "bad numbers are refused and change nothing" {

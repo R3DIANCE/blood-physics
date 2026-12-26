@@ -12,27 +12,28 @@ struct State {
     dq: math.Quat = math.Quat.IDENTITY
 }
 
-/// A state as it is stored: two rows of eight numbers, because only then the compiler loads eight
-/// bodies with eight instructions. Number 0 stands for every static body.
-@repr(C)
-@derive(Copy)
-struct Slot { speed: [f32; 8], place: [f32; 8] }
+/// Row `2 i` holds the velocities of state `i` and row `2 i + 1` its place, so that the compiler
+/// loads eight bodies with eight instructions. State 0 stands for every static body.
+@inline(always)
+fn open<F: physics.Field>(on: F, st: [[f32; 8]], i: u64) -> State {
+    let s = physics.store(on.row(st, 2 * i))
+    let p = physics.store(on.row(st, 2 * i + 1))
+    State { v: vec(s[0], s[1], s[2]), w: vec(s[3], s[4], s[5]), dp: vec(p[0], p[1], p[2]), dq: math.Quat { x: p[4], y: p[5], z: p[6], w: p[7] } }
+}
+@inline(always)
+fn close<F: physics.Field>(on: F, mut st: [[f32; 8]], i: u64, s: State) {
+    on.set_row(mut st, 2 * i, physics.load([s.v.x, s.v.y, s.v.z, s.w.x, s.w.y, s.w.z, 0.0, 0.0]))
+    on.set_row(mut st, 2 * i + 1, physics.load([s.dp.x, s.dp.y, s.dp.z, 0.0, s.dq.x, s.dq.y, s.dq.z, s.dq.w]))
+}
 
+/// Appends a state.
 @inline(always)
-fn State.close(s: State) -> Slot {
-    Slot { speed: [s.v.x, s.v.y, s.v.z, s.w.x, s.w.y, s.w.z, 0.0, 0.0], place: [s.dp.x, s.dp.y, s.dp.z, 0.0, s.dq.x, s.dq.y, s.dq.z, s.dq.w] }
+fn push_state(mut rows: Vec<[f32; 8]>, s: State) {
+    let i = rows.len() / 2
+    rows.push(NIL)
+    rows.push(NIL)
+    close(physics.Alone {}, mut rows[0..], i, s)
 }
-@inline(always)
-fn Slot.open(s: Slot) -> State {
-    let p = s.place
-    State { v: s.v(), w: s.w(), dp: vec(p[0], p[1], p[2]), dq: math.Quat { x: p[4], y: p[5], z: p[6], w: p[7] } }
-}
-@inline(always)
-fn Slot.v(s: Slot) -> math.Vec3 { vec(s.speed[0], s.speed[1], s.speed[2]) }
-@inline(always)
-fn Slot.w(s: Slot) -> math.Vec3 { vec(s.speed[3], s.speed[4], s.speed[5]) }
-@inline(always)
-fn Slot.set_speed(mut s: Slot, v: math.Vec3, w: math.Vec3) { s.speed = [v.x, v.y, v.z, w.x, w.y, w.z, 0.0, 0.0] }
 
 /// Eight vectors.
 @derive(Copy)
@@ -65,26 +66,26 @@ fn Vecs.minus(a: Vecs, b: Vecs, s: simd<f32, 8>) -> Vecs { Vecs { x: physics.min
 struct Speeds { v: Vecs, w: Vecs }
 
 @inline(always)
-fn speeds(st: Vec<Slot>, i: [u32; 8]) -> Speeds {
+fn speeds<F: physics.Field>(on: F, st: [[f32; 8]], i: [u32; 8]) -> Speeds {
     let m = physics.Rows {
-        r0: physics.load(st[i[0]].speed), r1: physics.load(st[i[1]].speed), r2: physics.load(st[i[2]].speed), r3: physics.load(st[i[3]].speed),
-        r4: physics.load(st[i[4]].speed), r5: physics.load(st[i[5]].speed), r6: physics.load(st[i[6]].speed), r7: physics.load(st[i[7]].speed),
+        r0: on.row6(st, 2 * i[0].to_u64()), r1: on.row6(st, 2 * i[1].to_u64()), r2: on.row6(st, 2 * i[2].to_u64()), r3: on.row6(st, 2 * i[3].to_u64()),
+        r4: on.row6(st, 2 * i[4].to_u64()), r5: on.row6(st, 2 * i[5].to_u64()), r6: on.row6(st, 2 * i[6].to_u64()), r7: on.row6(st, 2 * i[7].to_u64()),
     }.turned(true)
     Speeds { v: Vecs { x: m.r0, y: m.r1, z: m.r2 }, w: Vecs { x: m.r3, y: m.r4, z: m.r5 } }
 }
 
 @inline(always)
-fn keep_speeds(mut st: Vec<Slot>, i: [u32; 8], s: Speeds) {
+fn keep_speeds<F: physics.Field>(on: F, mut st: [[f32; 8]], i: [u32; 8], s: Speeds) {
     let zero = physics.wide(0.0)
     let t = physics.Rows { r0: s.v.x, r1: s.v.y, r2: s.v.z, r3: s.w.x, r4: s.w.y, r5: s.w.z, r6: zero, r7: zero }.turned(true)
-    st[i[0]].speed = physics.store(t.r0)
-    st[i[1]].speed = physics.store(t.r1)
-    st[i[2]].speed = physics.store(t.r2)
-    st[i[3]].speed = physics.store(t.r3)
-    st[i[4]].speed = physics.store(t.r4)
-    st[i[5]].speed = physics.store(t.r5)
-    st[i[6]].speed = physics.store(t.r6)
-    st[i[7]].speed = physics.store(t.r7)
+    on.set_row6(mut st, 2 * i[0].to_u64(), t.r0)
+    on.set_row6(mut st, 2 * i[1].to_u64(), t.r1)
+    on.set_row6(mut st, 2 * i[2].to_u64(), t.r2)
+    on.set_row6(mut st, 2 * i[3].to_u64(), t.r3)
+    on.set_row6(mut st, 2 * i[4].to_u64(), t.r4)
+    on.set_row6(mut st, 2 * i[5].to_u64(), t.r5)
+    on.set_row6(mut st, 2 * i[6].to_u64(), t.r6)
+    on.set_row6(mut st, 2 * i[7].to_u64(), t.r7)
 }
 
 /// How far eight bodies have moved, and a direction as seen after undoing their turn: the gap of a
@@ -93,10 +94,10 @@ fn keep_speeds(mut st: Vec<Slot>, i: [u32; 8], s: Speeds) {
 struct Places { dp: Vecs, n: Vecs }
 
 @inline(always)
-fn places(st: Vec<Slot>, i: [u32; 8], n: Vecs) -> Places {
+fn places<F: physics.Field>(on: F, st: [[f32; 8]], i: [u32; 8], n: Vecs) -> Places {
     let m = physics.Rows {
-        r0: physics.load(st[i[0]].place), r1: physics.load(st[i[1]].place), r2: physics.load(st[i[2]].place), r3: physics.load(st[i[3]].place),
-        r4: physics.load(st[i[4]].place), r5: physics.load(st[i[5]].place), r6: physics.load(st[i[6]].place), r7: physics.load(st[i[7]].place),
+        r0: on.row(st, 2 * i[0].to_u64() + 1), r1: on.row(st, 2 * i[1].to_u64() + 1), r2: on.row(st, 2 * i[2].to_u64() + 1), r3: on.row(st, 2 * i[3].to_u64() + 1),
+        r4: on.row(st, 2 * i[4].to_u64() + 1), r5: on.row(st, 2 * i[5].to_u64() + 1), r6: on.row(st, 2 * i[6].to_u64() + 1), r7: on.row(st, 2 * i[7].to_u64() + 1),
     }.turned(true)
     let two = physics.wide(2.0)
     let q = Vecs { x: m.r4, y: m.r5, z: m.r6 }
@@ -212,7 +213,7 @@ struct Block {
 
 /// Copies one contact into a lane. [[Block.finish]] works out the rest for all eight at once.
 @inline(always)
-fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ma: Inverse, mb: Inverse, soft: physics.Soft, st: Vec<Slot>) {
+fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ba: Body, bb: Body, soft: physics.Soft) {
     k.contact[i] = e
     k.a[i] = a
     k.b[i] = b
@@ -225,10 +226,10 @@ fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ma: Inver
     k.tx[i] = t1.x
     k.ty[i] = t1.y
     k.tz[i] = t1.z
-    k.ma[i] = ma.mass
-    k.mb[i] = mb.mass
-    k.ia.set(i, ma.inertia)
-    k.ib.set(i, mb.inertia)
+    k.ma[i] = ba.inv.mass
+    k.mb[i] = bb.inv.mass
+    k.ia.set(i, ba.inv.inertia)
+    k.ib.set(i, bb.inv.inertia)
     k.bias[i] = soft.bias * soft.mass
     k.soft_mass[i] = soft.mass
     k.soft_impulse[i] = soft.impulse
@@ -249,22 +250,23 @@ fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ma: Inver
         k.p[j].mass[i] = 1.0
         k.p[j].normal[i] = p.normal
         if is_heard {
-            let va = st[a].v().add(st[a].w().cross(p.ra))
-            let vb = st[b].v().add(st[b].w().cross(p.rb))
-            k.p[j].speed[i] = vb.sub(va).dot(n)
+            // State 0 is at rest, whatever a body that sleeps last did.
+            let va = if a == 0 { math.Vec3.ZERO } else { ba.v.plus(ba.w.crossed(p.ra)) }
+            let vb = if b == 0 { math.Vec3.ZERO } else { bb.v.plus(bb.w.crossed(p.rb)) }
+            k.p[j].speed[i] = vb.minus(va).dotted(n)
         }
     }
-    let t2 = t1.cross(n)
-    k.belt1[i] = c.belt.dot(t1)
-    k.belt2[i] = c.belt.dot(t2)
+    let t2 = t1.crossed(n)
+    k.belt1[i] = c.belt.dotted(t1)
+    k.belt2[i] = c.belt.dotted(t2)
     // Kept as a vector, since the directions along the surface change with the normal.
-    k.friction1[i] = c.friction_impulse.dot(t1)
-    k.friction2[i] = c.friction_impulse.dot(t2)
+    k.friction1[i] = c.friction_impulse.dotted(t1)
+    k.friction2[i] = c.friction_impulse.dotted(t2)
     k.twist[i] = c.twist_impulse
     if c.rolling > 0.0 {
         k.has_rolling = true
         k.rolling[i] = c.rolling
-        k.rolling_mass.set(i, ma.inertia.add(mb.inertia).inverse())
+        k.rolling_mass.set(i, ba.inv.inertia.add(bb.inv.inertia).inverse())
         k.rollx[i] = c.rolling_impulse.x
         k.rolly[i] = c.rolling_impulse.y
         k.rollz[i] = c.rolling_impulse.z
@@ -324,7 +326,7 @@ fn Block.finish(mut k: Block) {
 }
 
 /// Applies the impulses of the last substep again, which gets most of the way.
-fn warm_start(mut cs: Vec<Block>, mut st: Vec<Slot>) {
+fn warm_start<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]]) {
     for i in 0..cs.len() {
         let n = vecs(cs[i].nx, cs[i].ny, cs[i].nz)
         let t1 = vecs(cs[i].tx, cs[i].ty, cs[i].tz)
@@ -347,14 +349,14 @@ fn warm_start(mut cs: Vec<Block>, mut st: Vec<Slot>) {
         if cs[i].has_rolling { turn = turn.add(vecs(cs[i].rollx, cs[i].rolly, cs[i].rollz)) }
         let la = ra.cross(n).add(vecs(cs[i].oax, cs[i].oay, cs[i].oaz).cross(f)).add(turn)
         let lb = rb.cross(n).add(vecs(cs[i].obx, cs[i].oby, cs[i].obz).cross(f)).add(turn)
-        let a = speeds(st, cs[i].a)
+        let a = speeds(on, st, cs[i].a)
         a.v = a.v.minus(p, physics.load(cs[i].ma))
         a.w = a.w.sub(cs[i].ia.apply(la))
-        keep_speeds(mut st, cs[i].a, a)
-        let b = speeds(st, cs[i].b)
+        keep_speeds(on, mut st, cs[i].a, a)
+        let b = speeds(on, st, cs[i].b)
         b.v = b.v.plus(p, physics.load(cs[i].mb))
         b.w = b.w.add(cs[i].ib.apply(lb))
-        keep_speeds(mut st, cs[i].b, b)
+        keep_speeds(on, mut st, cs[i].b, b)
     }
 }
 
@@ -365,18 +367,18 @@ fn gap_now(p: BlockPoint, apart: simd<f32, 8>, na: Vecs, nb: Vecs) -> simd<f32, 
 }
 
 /// Pushes overlapping bodies apart with a soft spring. No friction yet.
-fn push_apart(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32, max_push: f32) {
+fn push_apart<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]], inv_h: f32, max_push: f32) {
     let zero = physics.wide(0.0)
     let one = physics.wide(1.0)
     let rate = physics.wide(inv_h)
     let slowest = physics.wide(-max_push)
     for i in 0..cs.len() {
         let n = vecs(cs[i].nx, cs[i].ny, cs[i].nz)
-        let at_a = places(st, cs[i].a, n)
-        let at_b = places(st, cs[i].b, n)
+        let at_a = places(on, st, cs[i].a, n)
+        let at_b = places(on, st, cs[i].b, n)
         let apart = at_b.dp.sub(at_a.dp).dot(n)
-        let a = speeds(st, cs[i].a)
-        let b = speeds(st, cs[i].b)
+        let a = speeds(on, st, cs[i].a)
+        let b = speeds(on, st, cs[i].b)
         let ma = n.scale(physics.load(cs[i].ma))
         let mb = n.scale(physics.load(cs[i].mb))
         let bias = physics.load(cs[i].bias)
@@ -400,8 +402,8 @@ fn push_apart(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32, max_push: f32) 
             b.v = b.v.plus(mb, d)
             b.w = b.w.add(cs[i].ib.apply(nb.scale(d)))
         }
-        keep_speeds(mut st, cs[i].a, a)
-        keep_speeds(mut st, cs[i].b, b)
+        keep_speeds(on, mut st, cs[i].a, a)
+        keep_speeds(on, mut st, cs[i].b, b)
     }
 }
 
@@ -412,16 +414,16 @@ fn shortened(ss: simd<f32, 8>, most: simd<f32, 8>) -> simd<f32, 8> {
 }
 
 /// Takes the speed that [[push_apart]] added out again and applies rolling resistance and friction.
-fn relax(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32) {
+fn relax<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]], inv_h: f32) {
     let zero = physics.wide(0.0)
     let rate = physics.wide(inv_h)
     for i in 0..cs.len() {
         let n = vecs(cs[i].nx, cs[i].ny, cs[i].nz)
-        let at_a = places(st, cs[i].a, n)
-        let at_b = places(st, cs[i].b, n)
+        let at_a = places(on, st, cs[i].a, n)
+        let at_b = places(on, st, cs[i].b, n)
         let apart = at_b.dp.sub(at_a.dp).dot(n)
-        let a = speeds(st, cs[i].a)
-        let b = speeds(st, cs[i].b)
+        let a = speeds(on, st, cs[i].a)
+        let b = speeds(on, st, cs[i].b)
         let ma = physics.load(cs[i].ma)
         let mb = physics.load(cs[i].mb)
         let na_m = n.scale(ma)
@@ -489,24 +491,24 @@ fn relax(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32) {
         a.w = a.w.sub(cs[i].ia.apply(oa.cross(p)))
         b.v = b.v.plus(p, mb)
         b.w = b.w.add(cs[i].ib.apply(ob.cross(p)))
-        keep_speeds(mut st, cs[i].a, a)
-        keep_speeds(mut st, cs[i].b, b)
+        keep_speeds(on, mut st, cs[i].a, a)
+        keep_speeds(on, mut st, cs[i].b, b)
     }
 }
 
 /// Lets bodies bounce, with no more impulse than their collision gave times the restitution, so
 /// that no energy appears. As in Box2D.
-fn bounce(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32, threshold: f32) {
+fn bounce<F: physics.Field>(mut cs: [Block], on: F, mut st: [[f32; 8]], inv_h: f32, threshold: f32) {
     let zero = physics.wide(0.0)
     let rate = physics.wide(inv_h)
     for i in 0..cs.len() {
         if !cs[i].has_bounce { continue }
         let n = vecs(cs[i].nx, cs[i].ny, cs[i].nz)
-        let at_a = places(st, cs[i].a, n)
-        let at_b = places(st, cs[i].b, n)
+        let at_a = places(on, st, cs[i].a, n)
+        let at_b = places(on, st, cs[i].b, n)
         let apart = at_b.dp.sub(at_a.dp).dot(n)
-        let a = speeds(st, cs[i].a)
-        let b = speeds(st, cs[i].b)
+        let a = speeds(on, st, cs[i].a)
+        let b = speeds(on, st, cs[i].b)
         let ma = n.scale(physics.load(cs[i].ma))
         let mb = n.scale(physics.load(cs[i].mb))
         let e = physics.load(cs[i].restitution)
@@ -536,7 +538,7 @@ fn bounce(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32, threshold: f32) {
             b.v = b.v.plus(mb, d)
             b.w = b.w.add(cs[i].ib.apply(nb.scale(d)))
         }
-        keep_speeds(mut st, cs[i].a, a)
-        keep_speeds(mut st, cs[i].b, b)
+        keep_speeds(on, mut st, cs[i].a, a)
+        keep_speeds(on, mut st, cs[i].b, b)
     }
 }

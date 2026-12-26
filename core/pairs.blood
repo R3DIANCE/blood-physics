@@ -11,7 +11,7 @@ pub struct Pairs {
 pub fn Pairs.new() -> Pairs { Pairs { keys: Vec.filled(16, 0), values: Vec.filled(16, 0), count: 0 } }
 
 /// The key of an unordered pair of slot numbers.
-@inline
+@inline(always)
 pub fn Pairs.key(a: u32, b: u32) -> u64 {
     let lo = if a < b { a } else { b }
     let hi = if a < b { b } else { a }
@@ -19,19 +19,19 @@ pub fn Pairs.key(a: u32, b: u32) -> u64 {
 }
 
 /// The two slot numbers of a key, the lower one first.
-@inline
+@inline(always)
 pub fn Pairs.slots(key: u64) -> (u32, u32) { (((key >> 32) - 1).to_u32(), (key & 0xFFFF_FFFF).to_u32()) }
 
-@inline
+@inline(always)
 priv fn home(key: u64, mask: u64) -> u64 {
     let x = key.wrapping_mul(0x9E37_79B9_7F4A_7C15)
     (x ^ (x >> 32)) & mask
 }
 
-@inline
+@inline(always)
 pub fn Pairs.len(p: Pairs) -> u64 { p.count }
 
-@inline
+@inline(always)
 pub fn Pairs.has(p: Pairs, key: u64) -> bool { p.find(key) != NONE }
 
 /// The value of `key`, or `NONE`.

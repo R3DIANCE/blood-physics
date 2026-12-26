@@ -21,14 +21,14 @@ pub struct Polygon {
     priv count: u32 = 0
 }
 
-@inline
+@inline(always)
 pub fn Polygon.len(p: Polygon) -> u64 { p.count.to_u64() }
-@inline
+@inline(always)
 pub fn Polygon.corner(p: Polygon, i: u64) -> math.Vec2 { vec(p.vx[i], p.vy[i]) }
-@inline
+@inline(always)
 pub fn Polygon.normal(p: Polygon, i: u64) -> math.Vec2 { vec(p.nx[i], p.ny[i]) }
 /// How far the edges are rounded outwards.
-@inline
+@inline(always)
 pub fn Polygon.rounding(p: Polygon) -> f32 { p.radius }
 
 /// What a shape on a body looks like, in the body's own frame. Sizes are in metres.
@@ -87,7 +87,7 @@ pub fn rounded_polygon(points: [math.Vec2], radius: f32) -> Shape fails { physic
     let p = Polygon { radius: radius, count: n.to_u32() }
     for i in 0..8u64 {
         let k = if i < n { i } else { n - 1 }
-        let e = hull[(k + 1) % n].sub(hull[k])
+        let e = hull[(k + 1) % n].minus(hull[k])
         let m = right_of(unit(e))
         p.vx[i] = hull[k].x
         p.vy[i] = hull[k].y
@@ -132,8 +132,8 @@ fn hull_of(points: [math.Vec2]) -> ([math.Vec2; 8], u64) fails { physics.Refused
         let next = if at == 0 { 1 } else { 0u64 }
         for i in 0..n {
             if i == at || i == next { continue }
-            let e = ps[next].sub(ps[at])
-            let d = ps[i].sub(ps[at])
+            let e = ps[next].minus(ps[at])
+            let d = ps[i].minus(ps[at])
             let side = cross(e, d)
             if side < 0.0 || (side == 0.0 && d.length_sq() > e.length_sq()) { next = i }
         }
@@ -146,7 +146,7 @@ fn hull_of(points: [math.Vec2]) -> ([math.Vec2; 8], u64) fails { physics.Refused
         let a = out[(i + count - 1) % count]
         let b = out[i]
         let c = out[(i + 1) % count]
-        if cross(b.sub(a), unit(c.sub(a))) <= 2.0 * physics.SLOP {
+        if cross(b.minus(a), unit(c.minus(a))) <= 2.0 * physics.SLOP {
             for j in i..count - 1 { out[j] = out[j + 1] }
             count -= 1
             i = 0
@@ -163,10 +163,10 @@ fn polygon_center(p: Polygon) -> math.Vec2 {
     let sum = math.Vec2.ZERO
     let area: f32 = 0.0
     for i in 1..p.len() - 1 {
-        let e1 = p.corner(i).sub(r)
-        let e2 = p.corner(i + 1).sub(r)
+        let e1 = p.corner(i).minus(r)
+        let e2 = p.corner(i + 1).minus(r)
         let a = 0.5 * cross(e1, e2)
-        sum = along(sum, a / 3.0, e1.add(e2))
+        sum = along(sum, a / 3.0, e1.plus(e2))
         area += a
     }
     along(r, 1.0 / area, sum)
@@ -199,7 +199,7 @@ pub fn Shape.check(s: Shape) fails { physics.Refused } {
                 let next = if i + 1 < p.len() { i + 1 } else { 0u64 }
                 if p.corner(i).distance_sq(p.corner(next)) < 0.25 * physics.SLOP * physics.SLOP { fail .BadShape }
                 // A flat box has corners apart but no inside.
-                if p.normal(i).dot(p.corner(i).sub(p.center)) < physics.SLOP { fail .BadShape }
+                if p.normal(i).dotted(p.corner(i).minus(p.center)) < physics.SLOP { fail .BadShape }
             }
         }
     }
@@ -221,7 +221,7 @@ pub fn Shape.mass(s: Shape, density: f32) -> Mass {
             Mass { mass: m, center: center, inertia: m * 0.5 * radius * radius }
         }
         .Capsule { a, b, radius } => {
-            let length = norm(b.sub(a))
+            let length = norm(b.minus(a))
             let disc = density * 3.14159265 * radius * radius
             let middle = density * 2.0 * radius * length
             // The centre of a half disc, from its flat side.
@@ -244,25 +244,25 @@ fn polygon_mass(p: Polygon, density: f32) -> Mass {
     for i in 0..n {
         v[i] = p.corner(i)
         // Rounded edges are counted by pushing the corners out.
-        if p.radius > 0.0 { v[i] = along(v[i], 1.412 * p.radius, unit(p.normal((i + n - 1) % n).add(p.normal(i)))) }
+        if p.radius > 0.0 { v[i] = along(v[i], 1.412 * p.radius, unit(p.normal((i + n - 1) % n).plus(p.normal(i)))) }
     }
     let r = v[0]
     let sum = math.Vec2.ZERO
     let area: f32 = 0.0
     let inertia: f32 = 0.0
     for i in 1..n - 1 {
-        let e1 = v[i].sub(r)
-        let e2 = v[i + 1].sub(r)
+        let e1 = v[i].minus(r)
+        let e2 = v[i + 1].minus(r)
         let d = cross(e1, e2)
         area += 0.5 * d
-        sum = along(sum, 0.5 * d / 3.0, e1.add(e2))
+        sum = along(sum, 0.5 * d / 3.0, e1.plus(e2))
         let x2 = e1.x * e1.x + e2.x * e1.x + e2.x * e2.x
         let y2 = e1.y * e1.y + e2.y * e1.y + e2.y * e2.y
         inertia += (0.25 / 3.0 * d) * (x2 + y2)
     }
-    let c = sum.scale(1.0 / area)
+    let c = sum.times(1.0 / area)
     let mass = density * area
-    Mass { mass: mass, center: r.add(c), inertia: density * inertia - mass * c.dot(c) }
+    Mass { mass: mass, center: r.plus(c), inertia: density * inertia - mass * c.dotted(c) }
 }
 
 /// The tight box around the shape at `at`.
@@ -275,7 +275,7 @@ pub fn Shape.bounds(s: Shape, at: Pose) -> Aabb {
     }
 }
 
-@inline
+@inline(always)
 fn line_bounds(a: math.Vec2, b: math.Vec2, radius: f32) -> Aabb { Aabb { lo: low(a, b), hi: high(a, b) }.grow(radius) }
 
 @inline
@@ -297,7 +297,7 @@ pub fn Shape.has_point(s: Shape, v: math.Vec2) -> bool {
         .Capsule { a, b, radius } => nearest_on(a, b, v).distance_sq(v) <= radius * radius
         .Polygon(p) => {
             for i in 0..p.len() {
-                if p.normal(i).dot(v.sub(p.corner(i))) > p.radius { return false }
+                if p.normal(i).dotted(v.minus(p.corner(i))) > p.radius { return false }
             }
             p.radius == 0.0 || distance(p.outline(), Outline.point(v), Pose {}).distance <= p.radius
         }
@@ -306,12 +306,12 @@ pub fn Shape.has_point(s: Shape, v: math.Vec2) -> bool {
 }
 
 /// The point of the line from `a` to `b` closest to `v`.
-@inline
+@inline(always)
 fn nearest_on(a: math.Vec2, b: math.Vec2, v: math.Vec2) -> math.Vec2 {
-    let e = b.sub(a)
-    let ee = e.dot(e)
+    let e = b.minus(a)
+    let ee = e.dotted(e)
     if ee <= 0.0 { return a }
-    along(a, physics.within(v.sub(a).dot(e) / ee, 0.0, 1.0), e)
+    along(a, physics.within(v.minus(a).dotted(e) / ee, 0.0, 1.0), e)
 }
 
 /// The middle of the shape, and how far its surface is from there at least and from `from` at most.
@@ -320,19 +320,19 @@ struct Extent { center: math.Vec2, least: f32, most: f32 }
 
 fn Shape.extent(s: Shape, from: math.Vec2) -> Extent {
     match s {
-        .Circle { center, radius } => Extent { center: center, least: radius, most: norm(center.sub(from)) + radius }
+        .Circle { center, radius } => Extent { center: center, least: radius, most: norm(center.minus(from)) + radius }
         .Capsule { a, b, radius } => Extent {
-            center: mix(a, b, 0.5), least: radius, most: physics.most(norm(a.sub(from)), norm(b.sub(from))) + radius,
+            center: mix(a, b, 0.5), least: radius, most: physics.most(norm(a.minus(from)), norm(b.minus(from))) + radius,
         }
         .Segment { a, b } | .Link { a, b, .. } => Extent {
-            center: mix(a, b, 0.5), least: 0.0, most: physics.most(norm(a.sub(from)), norm(b.sub(from))),
+            center: mix(a, b, 0.5), least: 0.0, most: physics.most(norm(a.minus(from)), norm(b.minus(from))),
         }
         .Polygon(p) => {
             let near = physics.HUGE
             let far: f32 = 0.0
             for i in 0..p.len() {
-                near = physics.least(near, p.normal(i).dot(p.corner(i).sub(p.center)))
-                far = physics.most(far, norm(p.corner(i).sub(from)))
+                near = physics.least(near, p.normal(i).dotted(p.corner(i).minus(p.center)))
+                far = physics.most(far, norm(p.corner(i).minus(from)))
             }
             Extent { center: p.center, least: near + p.radius, most: far + p.radius }
         }

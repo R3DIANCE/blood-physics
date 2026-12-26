@@ -1,0 +1,73 @@
+/// Arithmetic on the vectors of `math` that is always written out in place.
+///
+/// A release build is compiled in many parts, and a part does not always get to see the bodies of
+/// small functions from other packages, not even of those marked `@inline`. `a.sub(b)` was then a
+/// call in most places, which cost up to half of the time of a ray cast.
+namespace physics
+
+pub trait Vector {
+    fn plus(a: Self, b: Self) -> Self;
+    fn minus(a: Self, b: Self) -> Self;
+    fn times(a: Self, s: f32) -> Self;
+    fn dotted(a: Self, b: Self) -> f32;
+    fn negated(a: Self) -> Self;
+}
+
+impl Vector for math.Vec2 {
+    @inline(always)
+    fn plus(a: math.Vec2, b: math.Vec2) -> math.Vec2 { math.Vec2 { x: a.x + b.x, y: a.y + b.y } }
+    @inline(always)
+    fn minus(a: math.Vec2, b: math.Vec2) -> math.Vec2 { math.Vec2 { x: a.x - b.x, y: a.y - b.y } }
+    @inline(always)
+    fn times(a: math.Vec2, s: f32) -> math.Vec2 { math.Vec2 { x: a.x * s, y: a.y * s } }
+    @inline(always)
+    fn dotted(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.x + a.y * b.y }
+    @inline(always)
+    fn negated(a: math.Vec2) -> math.Vec2 { math.Vec2 { x: -a.x, y: -a.y } }
+}
+
+impl Vector for math.Vec3 {
+    @inline(always)
+    fn plus(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+    @inline(always)
+    fn minus(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+    @inline(always)
+    fn times(a: math.Vec3, s: f32) -> math.Vec3 { math.Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+    @inline(always)
+    fn dotted(a: math.Vec3, b: math.Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+    @inline(always)
+    fn negated(a: math.Vec3) -> math.Vec3 { math.Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+}
+
+/// Vectors with a cross product that is a vector.
+pub trait Solid { fn crossed(a: Self, b: Self) -> Self; }
+
+impl Solid for math.Vec3 {
+    @inline(always)
+    fn crossed(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+        math.Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+    }
+}
+
+/// Quaternions of length 1.
+pub trait Versor {
+    /// First `b`, then `a`.
+    fn turning(a: Self, b: Self) -> Self;
+    fn undone(a: Self) -> Self;
+    /// How alike two rotations are: 1 or -1 for the same, 0 for half a turn.
+    fn likeness(a: Self, b: Self) -> f32;
+}
+
+impl Versor for math.Quat {
+    @inline(always)
+    fn turning(a: math.Quat, b: math.Quat) -> math.Quat {
+        math.Quat {
+            x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        }
+    }
+    @inline(always)
+    fn undone(a: math.Quat) -> math.Quat { math.Quat { x: -a.x, y: -a.y, z: -a.z, w: a.w } }
+    @inline(always)
+    fn likeness(a: math.Quat, b: math.Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+}

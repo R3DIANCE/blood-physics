@@ -1,0 +1,151 @@
+/// `Plan`: how a step is cut into units for several threads, and in which order they come.
+namespace physics
+
+/// What the threads do in one stage.
+@derive(Copy, Eq)
+pub enum Phase { Build, SpeedUp, WarmJoints, WarmStart, SolveJoints, PushApart, MoveOn, RelaxJoints, Relax, Bounce }
+
+/// The joints or contacts `from..to` of a colour, or the awake bodies `from..to`.
+@derive(Copy)
+pub struct Span {
+    pub color: u32
+    pub from: u64
+    pub to: u64
+}
+
+/// Units are numbered: first those of bodies, then those of joints, then those of contacts.
+pub struct Plan {
+    pub bodies: Vec<Span>
+    pub joints: Vec<Span>
+    pub contacts: Vec<Span>
+    /// How many joints and contacts of a colour go into a unit, and the first unit of the colour.
+    pub joint_size: [u64; 25]
+    pub contact_size: [u64; 25]
+    pub joint_first: [u64; 25]
+    pub contact_first: [u64; 25]
+    pub stages: Vec<Stage>
+    pub phases: Vec<Phase>
+    pub claims: Vec<std.sync.Atomic<u64>>
+    priv base: u64
+}
+
+pub fn Plan.new() -> Plan {
+    Plan {
+        bodies: [], joints: [], contacts: [], joint_size: [1; 25], contact_size: [1; 25], joint_first: [0; 25], contact_first: [0; 25],
+        stages: [], phases: [], claims: [], base: 0,
+    }
+}
+
+/// Contacts are solved eight at a time, so units of contacts are whole eights.
+priv const LEAST_BODIES: u64 = 64
+priv const LEAST_JOINTS: u64 = 8
+priv const LEAST_CONTACTS: u64 = 32
+
+/// At most about four units for each thread: enough to even out the work, few enough to be cheap.
+priv fn unit_size(n: u64, workers: u64, least: u64) -> u64 {
+    let fair = (n / (4 * workers) + 7) / 8 * 8
+    if fair < least { least } else { fair }
+}
+
+/// The overflow has to be done in order, so it is one unit.
+priv fn cut(mut out: Vec<Span>, mut first: [u64; 25], mut size: [u64; 25], lists: Vec<Vec<u32>>, workers: u64, least: u64) {
+    out.clear()
+    for c in 0..COLORS + 1 {
+        let color = Net.color_at(c)
+        let n = lists[color].len()
+        first[color] = out.len()
+        size[color] = if color == OVERFLOW { MAX_SLOTS } else { unit_size(n, workers, least) }
+        cut_one(mut out, color, n, size[color])
+    }
+}
+priv fn cut_one(mut out: Vec<Span>, color: u32, n: u64, size: u64) {
+    let from: u64 = 0
+    while from < n {
+        let to = if n - from < size { n } else { from + size }
+        out.push(Span { color: color, from: from, to: to })
+        from = to
+    }
+}
+
+/// Cuts the work of the next step. The stages are those of `World.solve`, in its order.
+pub fn Plan.make(mut p: Plan, net: Net, substeps: u32, workers: u64) {
+    p.bodies.clear()
+    cut_one(mut p.bodies, 0, net.awake.len(), unit_size(net.awake.len(), workers, LEAST_BODIES))
+    cut(mut p.joints, mut p.joint_first, mut p.joint_size, net.joint_colors, workers, LEAST_JOINTS)
+    cut(mut p.contacts, mut p.contact_first, mut p.contact_size, net.colors, workers, LEAST_CONTACTS)
+    p.stages.clear()
+    p.phases.clear()
+    let units = p.bodies.len() + p.joints.len() + p.contacts.len()
+    while p.claims.len() < units { p.claims.push(std.sync.Atomic.new(0u64)) }
+    p.add(.Build, 0, units)
+    for _ in 0..substeps {
+        p.add(.SpeedUp, 0, p.bodies.len())
+        p.add_joints(.WarmJoints)
+        p.add_contacts(.WarmStart)
+        p.add_joints(.SolveJoints)
+        p.add_contacts(.PushApart)
+        p.add(.MoveOn, 0, p.bodies.len())
+        p.add_joints(.RelaxJoints)
+        p.add_contacts(.Relax)
+    }
+}
+
+/// The stages for bounces, once it is known that something bounces.
+pub fn Plan.make_bounces(mut p: Plan) {
+    p.stages.clear()
+    p.phases.clear()
+    p.add_contacts(.Bounce)
+    p.add_contacts(.Bounce)
+}
+
+priv fn Plan.add(mut p: Plan, phase: Phase, first: u64, count: u64) {
+    if count == 0 { return }
+    p.stages.push(Stage { first: first, count: count })
+    p.phases.push(phase)
+}
+
+/// One stage for each colour.
+priv fn Plan.add_joints(mut p: Plan, phase: Phase) {
+    let n = p.joints.len()
+    let k: u64 = 0
+    while k < n {
+        let to = k + 1
+        while to < n && p.joints[to].color == p.joints[k].color { to += 1 }
+        p.add(phase, p.bodies.len() + k, to - k)
+        k = to
+    }
+}
+priv fn Plan.add_contacts(mut p: Plan, phase: Phase) {
+    let n = p.contacts.len()
+    let k: u64 = 0
+    while k < n {
+        let to = k + 1
+        while to < n && p.contacts[to].color == p.contacts[k].color { to += 1 }
+        p.add(phase, p.bodies.len() + p.joints.len() + k, to - k)
+        k = to
+    }
+}
+
+/// The relay through the stages as they are now.
+pub fn Plan.relay(mut p: Plan, workers: u64) -> Relay {
+    let r = Relay.new(workers, p.base)
+    p.base += p.stages.len()
+    r
+}
+
+pub fn Plan.bytes(p: Plan) -> u64 {
+    (p.bodies.cap() + p.joints.cap() + p.contacts.cap()) * std.mem.size_of<Span>() + p.stages.cap() * 16 + p.phases.cap() + p.claims.cap() * 8
+}
+
+/// The size of the pieces in which `workers` threads share `n` things with `par_for_chunks_mut`.
+/// That uses as many threads as there are, so fewer are had by giving out fewer pieces.
+pub fn share(n: u64, workers: u64) -> u64 needs { std.tasks.Tasks } {
+    let pieces = if std.tasks.Tasks.width() > workers { workers } else { 4 * workers }
+    if n == 0 { 1 } else { (n + pieces - 1) / pieces }
+}
+
+/// [[share]] for going through slots, where a small piece is not worth handing over.
+pub fn piece(n: u64, workers: u64) -> u64 needs { std.tasks.Tasks } {
+    let size = share(n, workers)
+    if size < 32 { 32 } else { size }
+}

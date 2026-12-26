@@ -22,32 +22,32 @@ pub fn Rot.facing(v: math.Vec2) -> Rot { Rot { c: v.x, s: v.y }.unit() }
 pub fn Rot.angle(q: Rot) -> f32 { physics.atan2(q.s, q.c) }
 
 /// `q` turned by `r` as well.
-@inline
+@inline(always)
 pub fn Rot.mul(q: Rot, r: Rot) -> Rot { Rot { c: q.c * r.c - q.s * r.s, s: q.s * r.c + q.c * r.s } }
 
 /// The rotation from `q` to `r`.
-@inline
+@inline(always)
 pub fn Rot.to(q: Rot, r: Rot) -> Rot { Rot { c: q.c * r.c + q.s * r.s, s: q.c * r.s - q.s * r.c } }
 
-@inline
+@inline(always)
 pub fn Rot.apply(q: Rot, v: math.Vec2) -> math.Vec2 {
     math.Vec2 { x: q.c * v.x - q.s * v.y, y: q.s * v.x + q.c * v.y }
 }
 
 /// Undoes [[Rot.apply]].
-@inline
+@inline(always)
 pub fn Rot.undo(q: Rot, v: math.Vec2) -> math.Vec2 {
     math.Vec2 { x: q.c * v.x + q.s * v.y, y: q.c * v.y - q.s * v.x }
 }
 
-@inline
+@inline(always)
 fn Rot.unit(q: Rot) -> Rot {
     let m = (q.s * q.s + q.c * q.c).sqrt()
     if m > 0.0 { Rot { c: q.c / m, s: q.s / m } } else { Rot {} }
 }
 
 /// Between `q` and `r`, for sweeps of less than half a turn.
-@inline
+@inline(always)
 fn rot_mix(q: Rot, r: Rot, t: f32) -> Rot {
     Rot { c: (1.0 - t) * q.c + t * r.c, s: (1.0 - t) * q.s + t * r.s }.unit()
 }
@@ -61,18 +61,18 @@ pub struct Pose {
 }
 
 /// The world point of the local point `v`.
-@inline
+@inline(always)
 pub fn Pose.apply(t: Pose, v: math.Vec2) -> math.Vec2 {
     math.Vec2 { x: t.q.c * v.x - t.q.s * v.y + t.p.x, y: t.q.s * v.x + t.q.c * v.y + t.p.y }
 }
 
 /// The local point of the world point `v`.
-@inline
-pub fn Pose.undo(t: Pose, v: math.Vec2) -> math.Vec2 { t.q.undo(v.sub(t.p)) }
+@inline(always)
+pub fn Pose.undo(t: Pose, v: math.Vec2) -> math.Vec2 { t.q.undo(v.minus(t.p)) }
 
 /// Where `b` is as seen from `a`.
-@inline
-pub fn Pose.to(a: Pose, b: Pose) -> Pose { Pose { p: a.q.undo(b.p.sub(a.p)), q: a.q.to(b.q) } }
+@inline(always)
+pub fn Pose.to(a: Pose, b: Pose) -> Pose { Pose { p: a.q.undo(b.p.minus(a.p)), q: a.q.to(b.q) } }
 
 /// A box with sides along the axes.
 @repr(C)
@@ -82,32 +82,32 @@ pub struct Aabb {
     pub hi: math.Vec2 = math.Vec2.ZERO
 }
 
-@inline
-pub fn Aabb.around(center: math.Vec2, half: math.Vec2) -> Aabb { Aabb { lo: center.sub(half), hi: center.add(half) } }
+@inline(always)
+pub fn Aabb.around(center: math.Vec2, half: math.Vec2) -> Aabb { Aabb { lo: center.minus(half), hi: center.plus(half) } }
 
-@inline
+@inline(always)
 pub fn Aabb.grow(b: Aabb, by: f32) -> Aabb {
     Aabb { lo: math.Vec2 { x: b.lo.x - by, y: b.lo.y - by }, hi: math.Vec2 { x: b.hi.x + by, y: b.hi.y + by } }
 }
 
 impl physics.Bounds for Aabb {
-    @inline
+    @inline(always)
     fn union(a: Aabb, b: Aabb) -> Aabb {
         Aabb { lo: low(a.lo, b.lo), hi: high(a.hi, b.hi) }
     }
-    @inline
+    @inline(always)
     fn cost(a: Aabb) -> f32 { a.hi.x - a.lo.x + (a.hi.y - a.lo.y) }
-    @inline
+    @inline(always)
     fn overlaps(a: Aabb, b: Aabb) -> bool {
         a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y
     }
-    @inline
+    @inline(always)
     fn contains(a: Aabb, b: Aabb) -> bool {
         a.lo.x <= b.lo.x && a.lo.y <= b.lo.y && a.hi.x >= b.hi.x && a.hi.y >= b.hi.y
     }
-    @inline
+    @inline(always)
     fn middle(a: Aabb, axis: u32) -> f32 { if axis == 0 { a.lo.x + a.hi.x } else { a.lo.y + a.hi.y } }
-    @inline
+    @inline(always)
     fn axes(_: Aabb) -> u32 { 2 }
 }
 
@@ -134,12 +134,12 @@ fn right_of(v: math.Vec2) -> math.Vec2 { vec(v.y, -v.x) }
 @inline(always)
 fn norm(v: math.Vec2) -> f32 { (v.x * v.x + v.y * v.y).sqrt() }
 /// The direction of `v`, or zero when it has none.
-@inline
+@inline(always)
 fn unit(v: math.Vec2) -> math.Vec2 {
     let n = norm(v)
     if n < 1.1920929e-7 { return math.Vec2.ZERO }
     let k = 1.0 / n
     vec(k * v.x, k * v.y)
 }
-@inline
+@inline(always)
 fn is_sane(v: math.Vec2) -> bool { physics.is_within(v.x, physics.HUGE) && physics.is_within(v.y, physics.HUGE) }

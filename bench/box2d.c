@@ -1,5 +1,5 @@
 // Runs the scene files of scenes.py with Box2D, in the same way as flat.blood.
-// box2d FILE STEPS time | box2d FILE STEPS dump EVERY
+// box2d FILE STEPS time [THREADS] | box2d FILE STEPS dump EVERY [THREADS]
 #include "box2d/box2d.h"
 
 #include <stdint.h>
@@ -64,6 +64,9 @@ int main( int argc, char** argv )
 	wd.gravity = v2();
 	int substeps = (int)next();
 	wd.enableSleep = next() > 0.0f;
+	// With more than one worker and no callbacks it uses its own threads.
+	int last = every ? 5 : 4;
+	wd.workerCount = argc > last ? atoi( argv[last] ) : 1;
 	b2WorldId w = b2CreateWorld( &wd );
 	b2BodyId* bodies = malloc( count * sizeof( b2BodyId ) );
 	b2Vec2* rays = malloc( ( count + 1 ) * sizeof( b2Vec2 ) );

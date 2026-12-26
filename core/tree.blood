@@ -61,15 +61,15 @@ pub fn Tree.new<B>() -> Tree<B> {
     Tree<B> { nodes: [], root: NONE, free: NONE, leaves: 0, grown: 0, items: [], work: [] }
 }
 
-@inline
+@inline(always)
 pub fn Tree.len<B>(t: Tree<B>) -> u64 { t.leaves }
 
-@inline
+@inline(always)
 pub fn Tree.height<B>(t: Tree<B>) -> u64 {
     if t.root == NONE { 0 } else { (t.nodes[t.root].height & ~FLAGS).to_u64() }
 }
 
-@inline
+@inline(always)
 pub fn TreeNode.is_leaf<B>(n: TreeNode<B>) -> bool { n.left == NONE }
 
 priv fn Tree.make<B: Copy>(mut t: Tree<B>, bounds: B, left: u32, right: u32, height: u32) -> u32 {
@@ -84,7 +84,7 @@ priv fn Tree.make<B: Copy>(mut t: Tree<B>, bounds: B, left: u32, right: u32, hei
     (t.nodes.len() - 1).to_u32()
 }
 
-@inline
+@inline(always)
 priv fn Tree.drop_node<B>(mut t: Tree<B>, i: u32) {
     t.nodes[i].parent = t.free
     t.free = i
@@ -142,7 +142,7 @@ pub fn Tree.refresh<B>(mut t: Tree<B>, leaf: u32) {
 }
 
 /// Whether some leaf got a new box since [[Tree.settle]].
-@inline
+@inline(always)
 pub fn Tree.is_fresh<B>(t: Tree<B>) -> bool { t.root != NONE && (t.nodes[t.root].height & FRESH) != 0 }
 
 /// Two nodes still to be compared. A node with itself stands for all pairs below it.
@@ -155,7 +155,12 @@ pub struct Duo { a: u32, b: u32 }
 pub fn Tree.self_pairs<B: Bounds + Copy>(t: Tree<B>, mut work: Vec<Duo>, mut out: Vec<u64>) {
     if !t.is_fresh() { return }
     work.clear()
-    work.push(Duo { a: t.root, b: t.root })
+    t.below(t.root, mut work, mut out)
+}
+
+/// The pairs among the leaves below `root`. `work` is empty.
+priv fn Tree.below<B: Bounds + Copy>(t: Tree<B>, root: u32, mut work: Vec<Duo>, mut out: Vec<u64>) {
+    work.push(Duo { a: root, b: root })
     while work.len() > 0 {
         let top = work.len() - 1
         let d = work[top]
@@ -198,6 +203,77 @@ priv fn Tree.duos<B: Bounds + Copy>(t: Tree<B>, o: Tree<B>, a: u32, b: u32, mut 
         if work.len() == ground { break }
         d = work[work.len() - 1]
         work.truncate(work.len() - 1)
+    }
+}
+
+/// A part of the search for pairs that one thread does: below `duo` in the
+/// last tree and tree `with`.
+/// Take the pairs from `out`.
+pub struct Search {
+    priv duo: Duo
+    pub with: u32
+    priv work: Vec<Duo>
+    pub out: Vec<u64>
+}
+
+pub fn Search.new() -> Search { Search { duo: Duo { a: 0, b: 0 }, with: 0, work: [], out: [] } }
+pub fn Search.bytes(s: Search) -> u64 { s.work.cap() * 8 + s.out.cap() * 8 }
+
+/// Cuts what [[Tree.self_pairs]] of `trees[2]` and [[Tree.cross_pairs]] of it with the other two would
+/// do into at least `want` parts, or fewer when there is little to do. Returns how many of `parts`
+/// are used.
+pub fn cut_search<B: Bounds + Copy>(trees: [Tree<B>; 3], mut parts: Vec<Search>, want: u64) -> u64 {
+    let n: u64 = 0
+    let root = trees[2].root
+    if root == NONE { return 0 }
+    if trees[2].is_fresh() { add_search(mut parts, mut n, root, root, 2) }
+    for o in 0..2u32 { if trees[o].root != NONE { add_search(mut parts, mut n, root, trees[o].root, o) } }
+    // Each round replaces the parts it finds by the next smaller ones, until a round changes nothing.
+    while n < want {
+        let before = n
+        let was = n
+        for i in 0..before {
+            let d = parts[i].duo
+            let with = parts[i].with
+            let x = trees[2].nodes[d.a]
+            let y = trees[with].nodes[d.b]
+            if with == 2 && d.a == d.b {
+                if x.left == NONE || (x.height & FRESH) == 0 { continue }
+                parts[i].duo = Duo { a: x.left, b: x.left }
+                add_search(mut parts, mut n, x.right, x.right, 2)
+                add_search(mut parts, mut n, x.left, x.right, 2)
+            } else {
+                if ((x.height | y.height) & FRESH) == 0 || !Bounds.overlaps<B>(x.bounds, y.bounds) { continue }
+                if x.left == NONE && y.left == NONE { continue }
+                if y.left == NONE || (x.left != NONE && (x.height & ~FLAGS) >= (y.height & ~FLAGS)) {
+                    parts[i].duo = Duo { a: x.left, b: d.b }
+                    add_search(mut parts, mut n, x.right, d.b, with)
+                } else {
+                    parts[i].duo = Duo { a: d.a, b: y.left }
+                    add_search(mut parts, mut n, d.a, y.right, with)
+                }
+            }
+        }
+        if n == was { break }
+    }
+    n
+}
+
+priv fn add_search(mut parts: Vec<Search>, mut n: u64, a: u32, b: u32, with: u32) {
+    if parts.len() == n { parts.push(Search.new()) }
+    parts[n].duo = Duo { a: a, b: b }
+    parts[n].with = with
+    n += 1
+}
+
+/// Finds the pairs of one part.
+pub fn Search.run<B: Bounds + Copy>(mut s: Search, trees: [Tree<B>; 3]) {
+    s.out.clear()
+    s.work.clear()
+    if s.with == 2 && s.duo.a == s.duo.b {
+        trees[2].below(s.duo.a, mut s.work, mut s.out)
+    } else {
+        trees[2].duos(trees[s.with], s.duo.a, s.duo.b, mut s.work, mut s.out)
     }
 }
 
@@ -340,7 +416,7 @@ priv fn Tree.repair<B: Bounds + Copy>(mut t: Tree<B>, from: u32, rotate: bool) {
     }
 }
 
-@inline
+@inline(always)
 priv fn Tree.fit<B: Bounds + Copy>(mut t: Tree<B>, i: u32) {
     let l = t.nodes[i].left
     let r = t.nodes[i].right
@@ -502,7 +578,7 @@ pub struct Walk {
     priv more: Vec<u32>
 }
 
-@inline
+@inline(always)
 pub fn Walk.new<B>(t: Tree<B>) -> Walk {
     let w = Walk { stack: [0; 96], n: 0, more: [] }
     if t.root != NONE { w.push(t.root) }
@@ -510,20 +586,20 @@ pub fn Walk.new<B>(t: Tree<B>) -> Walk {
 }
 
 /// Starts again at the root of `t`.
-@inline
+@inline(always)
 pub fn Walk.restart<B>(mut w: Walk, t: Tree<B>) {
     w.n = 0
     if t.root != NONE { w.push(t.root) }
 }
 
-@inline
+@inline(always)
 priv fn Walk.push(mut w: Walk, i: u32) {
     if w.n < 96 { w.stack[w.n] = i } else { w.more.push(i) }
     w.n += 1
 }
 
 /// The next node, or `NONE`.
-@inline
+@inline(always)
 pub fn Walk.next(mut w: Walk) -> u32 {
     if w.n == 0 { return NONE }
     w.n -= 1
@@ -534,7 +610,7 @@ pub fn Walk.next(mut w: Walk) -> u32 {
 }
 
 /// Goes on to the children of `node` later, `right` last.
-@inline
+@inline(always)
 pub fn Walk.open(mut w: Walk, first: u32, last: u32) {
     w.push(last)
     w.push(first)

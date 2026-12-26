@@ -42,7 +42,7 @@ pub struct Filter {
     pub group: i32 = 0
 }
 
-@inline
+@inline(always)
 pub fn Filter.accepts(a: Filter, b: Filter) -> bool {
     if a.group == b.group && a.group != 0 { return a.group > 0 }
     (a.mask & b.category) != 0 && (a.category & b.mask) != 0
@@ -68,7 +68,7 @@ pub struct Soft {
 }
 
 /// The softness of a spring with `hertz` and `damping` (1 is critical) for steps of `h` seconds.
-@inline
+@inline(always)
 pub fn Soft.new(hertz: f32, damping: f32, h: f32) -> Soft {
     if hertz == 0.0 { return Soft { bias: 0.0, mass: 0.0, impulse: 0.0 } }
     let omega = 6.28318531 * hertz
@@ -120,5 +120,5 @@ pub struct Lens {
     pub skip: BodyId = BodyId.NONE
 }
 
-@inline
+@inline(always)
 pub fn Lens.sees(l: Lens, f: Filter) -> bool { (l.mask & f.category) != 0 && (l.category & f.mask) != 0 }

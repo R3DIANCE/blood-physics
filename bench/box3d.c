@@ -1,5 +1,5 @@
 // Runs the scene files of scenes.py with Box3D, in the same way as solid.blood.
-// box3d FILE STEPS time | box3d FILE STEPS dump EVERY
+// box3d FILE STEPS time [THREADS] | box3d FILE STEPS dump EVERY [THREADS]
 #include "box3d/box3d.h"
 
 #include <stdint.h>
@@ -65,6 +65,9 @@ int main( int argc, char** argv )
 	wd.gravity = v3();
 	int substeps = (int)next();
 	wd.enableSleep = next() > 0.0f;
+	// With more than one worker and no callbacks it uses its own threads.
+	int last = every ? 5 : 4;
+	wd.workerCount = argc > last ? atoi( argv[last] ) : 1;
 	b3WorldId w = b3CreateWorld( &wd );
 	b3BodyId* bodies = malloc( count * sizeof( b3BodyId ) );
 	b3Vec3* rays = malloc( ( count + 1 ) * sizeof( b3Vec3 ) );

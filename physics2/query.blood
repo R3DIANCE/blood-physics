@@ -39,9 +39,9 @@ pub fn World.ray_cast(w: World, from: math.Vec2, to: math.Vec2, lens: physics.Le
                 } else {
                     let l = w.trees[t].nodes[n.left].bounds
                     let r = w.trees[t].nodes[n.right].bounds
-                    let way = to.sub(from)
+                    let way = to.minus(from)
                     // The nearer child first, so that the other is often skipped.
-                    if l.lo.add(l.hi).sub(r.lo.add(r.hi)).dot(way) <= 0.0 { walk.open(n.left, n.right) } else { walk.open(n.right, n.left) }
+                    if l.lo.plus(l.hi).minus(r.lo.plus(r.hi)).dotted(way) <= 0.0 { walk.open(n.left, n.right) } else { walk.open(n.right, n.left) }
                 }
             }
             i = walk.next()
@@ -95,16 +95,16 @@ fn World.cast_at(w: World, i: u32, from: math.Vec2, to: math.Vec2, limit: f32, l
 }
 
 /// Whether the line from `a` towards `b` crosses the box within `limit` of the way.
-@inline
+@inline(always)
 fn ray_meets_box(a: math.Vec2, b: math.Vec2, limit: f32, box: Aabb) -> bool {
-    let d = b.sub(a)
-    let mid = box.lo.add(box.hi).scale(0.5)
-    let half = box.hi.sub(box.lo).scale(0.5)
+    let d = b.minus(a)
+    let mid = box.lo.plus(box.hi).times(0.5)
+    let half = box.hi.minus(box.lo).times(0.5)
     let e = along(a, limit, d)
     if physics.most(a.x, e.x) < box.lo.x || physics.least(a.x, e.x) > box.hi.x { return false }
     if physics.most(a.y, e.y) < box.lo.y || physics.least(a.y, e.y) > box.hi.y { return false }
     // The box must have corners on both sides of the line.
-    let c = a.sub(mid)
+    let c = a.minus(mid)
     let reach = half.x * d.y.abs() + half.y * d.x.abs()
     cross(d, c).abs() <= reach * 1.000001 + 1.0e-6 * (c.x.abs() + c.y.abs()) * (d.x.abs() + d.y.abs())
 }
@@ -121,47 +121,47 @@ fn Shape.ray(s: Shape, from: math.Vec2, to: math.Vec2, limit: f32) -> Option<Cas
 }
 
 fn ray_circle(center: math.Vec2, radius: f32, from: math.Vec2, to: math.Vec2, limit: f32) -> Option<CastHit> {
-    let f = from.sub(center)
-    if f.dot(f) <= radius * radius { return .Some(CastHit { fraction: 0.0, point: from, normal: math.Vec2.ZERO }) }
-    let d = to.sub(from)
-    let dd = d.dot(d)
+    let f = from.minus(center)
+    if f.dotted(f) <= radius * radius { return .Some(CastHit { fraction: 0.0, point: from, normal: math.Vec2.ZERO }) }
+    let d = to.minus(from)
+    let dd = d.dotted(d)
     if dd == 0.0 { return .None }
     // The point of the line nearest to the centre, then back along it.
-    let t = -f.dot(d) / dd
+    let t = -f.dotted(d) / dd
     let c = along(f, t, d)
-    let rest = radius * radius - c.dot(c)
+    let rest = radius * radius - c.dotted(c)
     if rest < 0.0 { return .None }
     let hit = t - (rest / dd).sqrt()
     if hit < 0.0 || hit > limit { return .None }
     let p = along(f, hit, d)
-    .Some(CastHit { fraction: hit, point: center.add(p), normal: unit(p) })
+    .Some(CastHit { fraction: hit, point: center.plus(p), normal: unit(p) })
 }
 
 fn ray_line(a: math.Vec2, b: math.Vec2, from: math.Vec2, to: math.Vec2, limit: f32, one_sided: bool) -> Option<CastHit> {
-    let e = b.sub(a)
-    let d = to.sub(from)
+    let e = b.minus(a)
+    let d = to.minus(from)
     let n = right_of(unit(e))
-    let side = from.sub(a).dot(n)
+    let side = from.minus(a).dotted(n)
     if one_sided && side < 0.0 { return .None }
-    let down = d.dot(n)
+    let down = d.dotted(n)
     if down == 0.0 { return .None }
     let t = -side / down
     if t < 0.0 || t > limit { return .None }
     let p = along(from, t, d)
-    let along_e = p.sub(a).dot(e)
-    if along_e < 0.0 || along_e > e.dot(e) { return .None }
-    .Some(CastHit { fraction: t, point: p, normal: if down < 0.0 { n } else { n.neg() } })
+    let along_e = p.minus(a).dotted(e)
+    if along_e < 0.0 || along_e > e.dotted(e) { return .None }
+    .Some(CastHit { fraction: t, point: p, normal: if down < 0.0 { n } else { n.negated() } })
 }
 
 fn ray_polygon(p: Polygon, from: math.Vec2, to: math.Vec2, limit: f32) -> Option<CastHit> {
-    let d = to.sub(from)
+    let d = to.minus(from)
     let lo: f32 = 0.0
     let hi = limit
     let which: u64 = 8
     for i in 0..p.len() {
         let n = p.normal(i)
-        let room = n.dot(p.corner(i).sub(from))
-        let speed = n.dot(d)
+        let room = n.dotted(p.corner(i).minus(from))
+        let speed = n.dotted(d)
         if speed == 0.0 {
             if room < 0.0 { return .None }
         } else {
@@ -186,8 +186,8 @@ fn ray_round(p: Polygon, from: math.Vec2, to: math.Vec2, limit: f32, s: Shape) -
     let nearest = limit
     for i in 0..p.len() {
         let next = if i + 1 < p.len() { i + 1 } else { 0u64 }
-        let out = p.normal(i).scale(p.radius)
-        if ray_line(p.corner(i).add(out), p.corner(next).add(out), from, to, nearest, true) is .Some(h) {
+        let out = p.normal(i).times(p.radius)
+        if ray_line(p.corner(i).plus(out), p.corner(next).plus(out), from, to, nearest, true) is .Some(h) {
             nearest = h.fraction
             best = .Some(h)
         }
@@ -246,7 +246,7 @@ pub fn World.overlap_box(w: World, area: Aabb, lens: physics.Lens, mut out: Vec<
     }
 }
 
-@inline
+@inline(always)
 fn World.is_seen(w: World, i: u32, lens: physics.Lens) -> bool {
     let row = w.shapes[i]
     (row.flags & SENSOR) == 0 && lens.sees(row.filter) && !(lens.skip.is_live(w.body_slots) && lens.skip.index() == row.body)
@@ -276,15 +276,15 @@ pub fn World.shape_cast(w: World, shape: Shape, at: Pose, way: math.Vec2, lens: 
     let limit: f32 = 1.0
     let mine = shape.outline()
     let area = shape.bounds(at).grow(physics.SLOP)
-    let half = area.hi.sub(area.lo).scale(0.5)
-    let from = area.lo.add(half)
-    let to = from.add(way)
+    let half = area.hi.minus(area.lo).times(0.5)
+    let from = area.lo.plus(half)
+    let to = from.plus(way)
     for t in 0..3u64 {
         let walk = physics.Walk.new(w.trees[t])
         let i = walk.next()
         while i != physics.NONE {
             let n = w.trees[t].nodes[i]
-            if ray_meets_box(from, to, limit, Aabb { lo: n.bounds.lo.sub(half), hi: n.bounds.hi.add(half) }) {
+            if ray_meets_box(from, to, limit, Aabb { lo: n.bounds.lo.minus(half), hi: n.bounds.hi.plus(half) }) {
                 if n.is_leaf() {
                     if w.is_seen(n.right, lens) {
                         let pose = w.bodies[w.shapes[n.right].body].pose
@@ -343,7 +343,7 @@ fn World.contact_view(w: World, e: u32) -> ContactView {
     let pair = w.shape_pair(c)
     let from = w.bodies[w.net.contacts[e].a].center
     ContactView {
-        a: pair.a, b: pair.b, normal: c.normal, points: [from.add(c.p[0].ra), from.add(c.p[1].ra)],
+        a: pair.a, b: pair.b, normal: c.normal, points: [from.plus(c.p[0].ra), from.plus(c.p[1].ra)],
         impulses: [c.p[0].normal, c.p[1].normal], count: c.n,
     }
 }
@@ -375,16 +375,16 @@ pub fn World.draw<P: Pen>(w: World, mut pen: P) {
             .Circle { center, radius } => {
                 let c = pose.apply(center)
                 pen.circle(c, radius, ink)
-                pen.line(c, c.add(pose.q.apply(vec(radius, 0.0))), ink)
+                pen.line(c, c.plus(pose.q.apply(vec(radius, 0.0))), ink)
             }
             .Capsule { a, b, radius } => {
                 let p = pose.apply(a)
                 let q = pose.apply(b)
-                let side = left_of(unit(q.sub(p))).scale(radius)
+                let side = left_of(unit(q.minus(p))).times(radius)
                 pen.circle(p, radius, ink)
                 pen.circle(q, radius, ink)
-                pen.line(p.add(side), q.add(side), ink)
-                pen.line(p.sub(side), q.sub(side), ink)
+                pen.line(p.plus(side), q.plus(side), ink)
+                pen.line(p.minus(side), q.minus(side), ink)
             }
             .Segment { a, b } | .Link { a, b, .. } => pen.line(pose.apply(a), pose.apply(b), ink)
             .Polygon(p) => {
