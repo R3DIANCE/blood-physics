@@ -355,3 +355,67 @@ test "a warm world with a mesh and a mover allocates nothing" {
     assert std.perf.heap_allocs() - before == 0
     assert w.net.touching > 48 && m.at.y > 0.0
 }
+
+/// How high the surface of [[as_triangles]] is at `x`, `z`, counted from its corner.
+fn height_at(h: Vec<f32>, cols: u64, step: f32, x: f32, z: f32) -> f32 {
+    let (c, r) = ((x / step).floor().to_u64(), (z / step).floor().to_u64())
+    let (u, v) = (x / step - c.to_f32(), z / step - r.to_f32())
+    let i = r * cols + c
+    if u + v <= 1.0 { h[i] + u * (h[i + 1] - h[i]) + v * (h[i + cols] - h[i]) } else { h[i + cols + 1] + (1.0 - u) * (h[i + cols] - h[i + cols + 1]) + (1.0 - v) * (h[i + 1] - h[i + cols + 1]) }
+}
+
+/// Lets bodies of every shape fall on hills at `speed` and counts those whose centre is ever below.
+fn fallen(seed: u64, as_mesh: bool, count: u64, size: f32, speed: f32, steps: u64) -> u64 {
+    let d = Dice { state: seed }
+    let n: u64 = 81
+    let h: Vec<f32> = []
+    for r in 0..n {
+        for c in 0..n {
+            let (x, z) = (c.to_f32() * 0.5, r.to_f32() * 0.5)
+            let wave = physics.cos_sin(x * 0.5).1 * physics.cos_sin(z * 0.4).0 + 0.3 * physics.cos_sin(x * 1.7 + z * 1.3).1
+            h.push(1.5 * wave + d.in(0.0, 0.1))
+        }
+    }
+    let w = World.new(WorldDef { can_sleep: false })
+    let m = if as_mesh { as_triangles(n, n, 0.5, h) } else { (try Mesh.from_heights(n, n, 0.5, 0.5, h)).ok() ?? Mesh.nothing() }
+    let _ = laid(mut w, move m, Pose {}, ShapeDef {})
+    let bodies: Vec<physics.BodyId> = []
+    for i in 0..count {
+        let k = i % 144
+        let p = vec(13.0 + 1.2 * (k % 12).to_f32() + d.in(-0.2, 0.2), 3.0 + 1.2 * (i / 144).to_f32(), 13.0 + 1.2 * (k / 12).to_f32() + d.in(-0.2, 0.2))
+        let v = vec(d.in(-0.5, 0.5), d.in(-1.0, -0.5), d.in(-0.5, 0.5)).scale(speed)
+        let b = (try w.add_body(BodyDef { pose: Pose { p: p, q: d.quat() }, velocity: v, spin: d.spot(0.2 * speed) })).ok() ?? physics.BodyId.NONE
+        let s = match i % 4 {
+            0 => sphere(size * d.in(0.4, 1.0))
+            1 => capsule(vec(-size * d.in(0.2, 0.8), 0.0, 0.0), vec(size * d.in(0.2, 0.8), 0.0, 0.0), size * d.in(0.2, 0.5))
+            2 => box(size * d.in(0.3, 1.0), size * d.in(0.3, 1.0), size * d.in(0.3, 1.0))
+            _ => Shape.Hull((try w.add_hull(some_hull(mut d, size))).ok() ?? HullId.NONE)
+        }
+        let _ = add(mut w, b, s, ShapeDef {})
+        bodies.push(b)
+    }
+    let is_low: Vec<bool> = Vec.filled(count, false)
+    let low: u64 = 0
+    for _ in 0..steps {
+        let _ = w.step(TICK)
+        for i in 0..count {
+            let p = w.bodies[bodies[i].index()].center
+            if is_low[i] { continue }
+            // Who leaves over the edge may fall.
+            if p.x < 0.0 || p.z < 0.0 || p.x >= 40.0 || p.z >= 40.0 { is_low[i] = true; continue }
+            if p.y > -4.0 && p.y > height_at(h, n, 0.5, p.x, p.z) - 0.01 { continue }
+            is_low[i] = true
+            low += 1
+        }
+    }
+    low
+}
+
+test "nothing falls through hills, however long it lies on them" (seed: u64) {
+    assert fallen(seed, seed % 2 == 1, 48, 0.5, 0.0, 600) == 0
+}
+
+test "nothing that is shot at hills gets through them" (seed: u64) {
+    assert fallen(seed + 10, seed % 2 == 1, 144, 0.15, 250.0, 60) == 0
+    assert fallen(seed + 20, seed % 2 == 0, 144, 0.4, 100.0, 60) == 0
+}

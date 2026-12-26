@@ -719,3 +719,56 @@ test "a box sleeps although one that has left it still moves" {
     run(mut w, 120)
     assert !view(w, a).is_awake && view(w, b).is_awake && w.counts().islands == 2
 }
+
+/// Shoots small shapes of every kind at rough ground, of segments or of a chain, and counts those whose
+/// centre is ever below.
+fn fallen(seed: u64, as_chain: bool, speed: f32) -> u64 {
+    let d = Dice { state: seed }
+    let w = World.new(WorldDef { can_sleep: false })
+    let g = put(mut w, .Static, 0.0, 0.0)
+    let h: Vec<f32> = []
+    for i in 0..121u64 { h.push(1.5 * physics.cos_sin(i.to_f32() * 0.3).1 + d.in(0.0, 0.3)) }
+    let line: Vec<math.Vec2> = []
+    for i in 0..121u64 { line.push(vec(0.5 * i.to_f32() - 30.0, h[i])) }
+    if as_chain {
+        // The front of a chain is on its right.
+        line.reverse()
+        assert (try w.add_chain(g, line, false, ShapeDef {})).is_ok()
+    } else {
+        for i in 0..120u64 { let _ = add(mut w, g, segment(line[i], line[i + 1]), ShapeDef {}) }
+    }
+    let bodies: Vec<physics.BodyId> = []
+    for i in 0..180u64 {
+        let p = vec((i % 60).to_f32() * 0.4 - 12.0, 3.0 + 0.4 * (i / 60).to_f32())
+        let q = Rot.new(d.in(-3.0, 3.0))
+        let b = (try w.add_body(BodyDef { pose: Pose { p: p, q: q }, velocity: vec(d.in(-0.5, 0.5), d.in(-1.0, -0.5)).times(speed), spin: 0.2 * speed * d.in(-1.0, 1.0) })).ok() ?? physics.BodyId.NONE
+        let s = match i % 3 {
+            0 => circle(d.in(0.05, 0.15))
+            1 => capsule(vec(-d.in(0.03, 0.12), 0.0), vec(d.in(0.03, 0.12), 0.0), d.in(0.03, 0.07))
+            _ => box(d.in(0.04, 0.15), d.in(0.04, 0.15))
+        }
+        let _ = add(mut w, b, s, ShapeDef {})
+        bodies.push(b)
+    }
+    let is_low: Vec<bool> = Vec.filled(bodies.len(), false)
+    let low: u64 = 0
+    for _ in 0..120u64 {
+        let _ = w.step(TICK)
+        for i in 0..bodies.len() {
+            let p = w.bodies[bodies[i].index()].center
+            if is_low[i] { continue }
+            // Who leaves over an end may fall. The first and last piece of a chain are not solid.
+            if p.x < -29.5 || p.x >= 29.5 { is_low[i] = true; continue }
+            let c = ((p.x + 30.0) * 2.0).floor().to_u64()
+            let u = (p.x + 30.0) * 2.0 - c.to_f32()
+            if p.y > h[c] + u * (h[c + 1] - h[c]) - 0.01 { continue }
+            is_low[i] = true
+            low += 1
+        }
+    }
+    low
+}
+
+test "nothing that is shot at rough ground gets through it" (seed: u64) {
+    for as_chain in [false, true] { assert fallen(seed, as_chain, 60.0 + 60.0 * (seed % 4).to_f32()) == 0 }
+}

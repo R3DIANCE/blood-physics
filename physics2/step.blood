@@ -666,6 +666,11 @@ fn World.swept(w: World, mut b: Body, i: u32, dt: f32, trees: u64, mut found: Ve
             let still = Sweep { local: ob.local, c0: ob.center.minus(base), c1: ob.center.minus(base), q0: ob.pose.q, q1: ob.pose.q }
             let middle = shape.middle()
             let core = 0.25 * shape.extent(middle).least
+            if is_line(other.form) {
+                let t = w.center_stops(other, still.pose_at(0.0), start.apply(middle), end.apply(middle), core)
+                // The centre of a shape beside that of its body goes along an arc.
+                if t < first { first = if w.center_stops(other, still.pose_at(0.0), start.apply(middle), sweep.pose_at(t).apply(middle), core) < 1.0 { 0.0 } else { t } }
+            }
             if other.form is .Link && passes_along(w.links.items[other.at], still.pose_at(0.0), start.apply(middle), end.apply(middle), core) { continue }
             let theirs = w.shape_at(o).outline()
             if first_touch(theirs, still, shape.outline(), sweep, first) is .Some(t) {
@@ -687,6 +692,23 @@ fn World.swept(w: World, mut b: Body, i: u32, dt: f32, trees: u64, mut found: Ve
     }
     b.c0 = b.center
     b.q0 = b.pose.q
+}
+
+/// How far a centre can go from `c1` to `c2` before it is past a segment, or past a chain link from
+/// its front, at most 1, and `keep` before it. Whatever the shape around it does: from the other side
+/// nothing would hold it.
+fn World.center_stops(w: World, o: ShapeRow, at: Pose, c1: math.Vec2, c2: math.Vec2, keep: f32) -> f32 {
+    let (a, b) = if o.form is .Link { (w.links.items[o.at].a, w.links.items[o.at].b) } else { (w.rounds.items[o.at].a, w.rounds.items[o.at].b) }
+    let p = at.apply(a)
+    let e = at.apply(b).minus(p)
+    let long = norm(e)
+    e = unit(e)
+    let g1 = cross(c1.minus(p), e)
+    let g2 = cross(c2.minus(p), e)
+    if o.form is .Link && g1 < 0.0 || g1 * g2 >= 0.0 { return 1.0 }
+    let along_it = e.dotted(mix(c1, c2, g1 / (g1 - g2)).minus(p))
+    if along_it < -physics.SLOP || along_it > long + physics.SLOP { return 1.0 }
+    physics.most(g1.abs() - keep, 0.0) / (g1 - g2).abs()
 }
 
 /// Whether a move along a chain link is slow enough towards it, or starts behind it.

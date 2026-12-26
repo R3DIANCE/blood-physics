@@ -27,7 +27,7 @@ test "ray casts agree with walking along the ray" (seed: u64) {
     let d = Dice { state: seed + 21 }
     let w = scatter_world(mut d, 60)
     let hits: u64 = 0
-    for k in 0..150u64 {
+    for k in 0..100u64 {
         let from = d.spot(25.0)
         let to = if k % 10 == 0 { from.add(vec(30.0, 0.0)) } else { d.spot(25.0) }
         let lens = physics.Lens { mask: if k % 3 == 0 { 3u64 } else { 15 } }

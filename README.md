@@ -122,15 +122,16 @@ catch bodies that pass through them within one step.
   stale handles give a typed `physics.Refused`. Coordinates end at 100 km; the precision of `f32`
   gets coarse long before that, about 1 mm at 10 km.
 - **`tag`** on bodies, shapes and joints is a `u64` of yours, for example an entity.
-- **Deterministic:** the same calls give the same bits, in dev and release builds, on Windows and
-  Linux, on one thread or many. `World.fingerprint` turns the state into one number to compare. A
-  test holds fixed worlds against numbers written down once. It was tested on x86-64 only. Creating
-  things in another order is another world.
+- **Deterministic within one version:** the same calls give the same bits, in dev and release builds,
+  for processors with and without AVX2, on Windows and Linux, on one thread or many. CI compares 73
+  scenes with numbers written down once. `World.fingerprint` turns the state into one number to
+  compare. **Another version may give other bits:** those of 0.4.0 differ from 0.3.0. So everyone in a
+  lockstep game, and whoever replays recorded input, needs the same version of all these packages. It was
+  tested on x86-64 only. Creating things in another order is another world.
 - **No allocation** in a step once the world has reached its working size. `step_with` allocates a few
   small lists each time to hand out the work.
 - **CPU:** Blood builds for x86-64 with AVX2 unless told otherwise. For older processors
-  (`BLOOD_CPU=x86-64`) the results stay the same, but fused multiply-adds become function calls and a
-  step can take 10 times as long.
+  (`BLOOD_CPU=x86-64`) the results are the same and a step takes OLDCOST.
 
 ## Speed
 
@@ -163,6 +164,8 @@ from threads. A body with a box takes about 0.6 KB in 2D and 0.7 KB in 3D, a tou
 - **Random worlds** in which bodies, shapes and joints come, go, jump and change, with everything
   that must hold checked after every step.
 - **Threads:** the same worlds on 1 to 40 threads, bit for bit.
+- **Nothing gets through the ground:** bodies of every shape lie on hills for 600 steps, and small ones
+  are shot at them at up to 250 m/s. After each step every centre has to be above the surface.
 - Parts of the code were broken on purpose to see that a test notices.
 
 ```sh
