@@ -59,10 +59,17 @@ pub struct Hull {
     priv inner: f32
 }
 
-/// The smallest convex solid around `points`. Points inside it or within about a ten thousandth of
-/// its size from its surface are left out, and if it still has more than 64 corners, those that
-/// matter least. Refuses fewer than 4 points and what is flat, that is less than 5 mm from the
-/// centre to a face.
+/// The smallest convex solid around `points`. Points inside it or close to its surface are left
+/// out, and if it still has more than 64 corners, those that matter least.
+///
+/// Every edge bends outwards. No point is further than 0.0004 times the size of the solid (the
+/// diagonal of the box around it) outside a face, unless it was left out for want of corners, and
+/// no corner of a face is further than that from the plane of the face. Far from the origin, where
+/// `f32` is coarser, the limit is a millionth of the coordinates.
+///
+/// Fails with `.BadShape` for fewer than 4 points, for what is flat, that is less than 5 mm from
+/// the centre to a face, and for the rare set that no such solid can be made of. Fails with
+/// `.BadNumber` for coordinates that are not finite or too large.
 pub fn Hull.new(points: [math.Vec3]) -> Hull fails { physics.Refused } {
     if points.len() < 4 { fail .BadShape }
     for v in points {
@@ -287,7 +294,9 @@ fn build_hull(points: [math.Vec3], relative: f64) -> Hull fails { physics.Refuse
     let ts: Vec<Tri> = [tri(ps, a, b, c), tri(ps, a, d, b), tri(ps, b, d, c), tri(ps, c, d, a)]
     let used: u64 = 4
     let edges: Vec<(u32, u32)> = []
-    while used < MAX_CORNERS {
+    // How far outside the points are that no corner is left for.
+    let left: f64 = 0.0
+    loop {
         let most = tol
         let top: u64 = 0
         let which = ps.len()
@@ -302,6 +311,10 @@ fn build_hull(points: [math.Vec3], relative: f64) -> Hull fails { physics.Refuse
             }
         }
         if which == ps.len() { break }
+        if used == MAX_CORNERS {
+            left = most
+            break
+        }
         // Everything the point can see goes, as far as it hangs together with the furthest one.
         let seen: u32 = 1
         for t in 0..ts.len() { ts[t].face = 0 }
@@ -366,10 +379,41 @@ fn build_hull(points: [math.Vec3], relative: f64) -> Hull fails { physics.Refuse
         face_count += 1
     }
 
+    // A triangle may lean inwards against its neighbour by up to `tol`, because a new corner does
+    // not see what it is only that far above. If the two did not end up in one face, the edge
+    // between the faces can bend inwards, or the outline of a nearly flat face can. So join such
+    // faces, the worst first, until everything is convex.
+    let slack = (4.0 * tol).to_f32()
+    let h = outlined(points, ts, face_count)?
+    loop {
+        let (f, g) = h.dent(slack)
+        if f == g { break }
+        face_count -= 1
+        if face_count < 4 { fail .BadShape }
+        for i in 0..ts.len() {
+            if ts[i].face == g { ts[i].face = f }
+            if ts[i].face == face_count { ts[i].face = g }
+        }
+        h = outlined(points, ts, face_count)?
+    }
+    // Every point must be inside, and every corner on the outside.
+    let room = slack + left.to_f32()
+    for p in h.planes {
+        for v in h.points { if p.gap(v) > slack { fail .BadShape } }
+        for v in points { if p.gap(v) > room { fail .BadShape } }
+    }
+    for e in h.edges { if h.planes[e.face].gap(h.points[e.from]) < -slack { fail .BadShape } }
+    if !(h.inner >= physics.SLOP) { fail .BadShape }
+    move h
+}
+
+/// The hull whose faces are the triangles with the same number, 0 up to `count`.
+fn outlined(points: [math.Vec3], ts: Vec<Tri>, count: u32) -> Hull fails { physics.Refused } {
+    let edges: Vec<(u32, u32)> = []
     // The outline of each face, then without corners that only two faces share.
     let loops: Vec<Vec<u32>> = []
-    let degree: Vec<u32> = Vec.filled(ps.len(), 0)
-    for f in 0..face_count {
+    let degree: Vec<u32> = Vec.filled(points.len(), 0)
+    for f in 0..count {
         edges.clear()
         for i in 0..ts.len() {
             let t = ts[i]
@@ -393,7 +437,7 @@ fn build_hull(points: [math.Vec3], relative: f64) -> Hull fails { physics.Refuse
         for v in ring { degree[v] += 1 }
         loops.push(move ring)
     }
-    let place: Vec<u32> = Vec.filled(ps.len(), physics.NONE)
+    let place: Vec<u32> = Vec.filled(points.len(), physics.NONE)
     let corners: Vec<math.Vec3> = []
     for f in 0..loops.len() {
         let ring: Vec<u32> = []
@@ -410,13 +454,53 @@ fn build_hull(points: [math.Vec3], relative: f64) -> Hull fails { physics.Refuse
     }
     let h = assemble(corners, loops)?
     if h.points.len() + h.planes.len() != h.edges.len() / 2 + 2 { fail .BadShape }
-    // Every point that was used must be inside, and every corner on the outside.
-    let slack = (4.0 * tol).to_f32()
-    for p in h.planes {
-        for v in h.points { if p.gap(v) > slack { fail .BadShape } }
-    }
-    if !(h.inner >= physics.SLOP) { fail .BadShape }
     move h
+}
+
+/// The two faces to join where the hull is not convex, or twice the same number if it is: those at
+/// the edge that bends inwards most, else those beside the deepest notch in the outline of a face,
+/// if any corner of a face is more than `slack` beyond one of its sides. A bend outwards by less
+/// than a millionth counts as inwards.
+fn Hull.dent(h: Hull, slack: f32) -> (u32, u32) {
+    let pair: (u32, u32) = (0, 0)
+    let worst: f64 = 1.0e-6
+    for i in 0..h.edges.len() / 2 {
+        let (one, two) = (h.edges[2 * i], h.edges[2 * i + 1])
+        let u = Fine.of(h.planes[one.face].n)
+        let v = Fine.of(h.planes[two.face].n)
+        let way = Fine.of(h.points[two.from]).sub(Fine.of(h.points[one.from]))
+        let bend = u.cross(v).dot(way) / way.size()
+        if !(bend > worst) {
+            worst = bend
+            pair = (one.face.to_u32(), two.face.to_u32())
+        }
+    }
+    if pair.0 != pair.1 { return pair }
+    let beyond: f32 = 0.0
+    let deepest: f32 = 0.0
+    for i in 0..h.edges.len() {
+        let e = h.edges[i]
+        let n = h.planes[e.face].n
+        let a = h.points[e.from]
+        let b = h.points[h.edges[e.next].from]
+        let side = unit(b.sub(a).cross(n))
+        let at = h.edges[e.next].next
+        let c = h.points[h.edges[at].from]
+        while at != i {
+            beyond = physics.most(beyond, side.dot(h.points[h.edges[at].from].sub(a)))
+            at = h.edges[at].next
+        }
+        // How far `b` lies inside the line from `a` to `c`.
+        let notch = unit(c.sub(a).cross(n)).dot(a.sub(b))
+        if notch > deepest {
+            deepest = notch
+            let f = h.edges[i ^ 1].face
+            let g = h.edges[e.next ^ 1].face
+            let nearer = if h.planes[f].n.dot(n) > h.planes[g].n.dot(n) { f } else { g }
+            pair = (e.face.to_u32(), nearer.to_u32())
+        }
+    }
+    if beyond > slack { pair } else { (0, 0) }
 }
 
 /// Makes a hull of corners and faces, each face a ring of corner numbers, counterclockwise from

@@ -17,12 +17,12 @@ that he neither made nor endorses.
 
 | 2D | 3D |
 |---|---|
-| `blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path physics3` |
+| `blood pkg add github:R3DIANCE/blood-physics@v0.4.1 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.4.1 --path physics3` |
 
 and beside either of them
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.4.1 --path core --name physics
 blood pkg add math
 ```
 
@@ -61,7 +61,7 @@ More programs, all of them run by CI: [2D](physics2/README.md), [3D](physics3/RE
 who adds it grants the capability for it (`threads3` for 3D):
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path threads2 --caps=Scheduler
+blood pkg add github:R3DIANCE/blood-physics@v0.4.1 --path threads2 --caps=Scheduler
 ```
 
 ```blood
@@ -125,9 +125,10 @@ catch bodies that pass through them within one step.
 - **Deterministic within one version:** the same calls give the same bits, in dev and release builds,
   for processors with and without AVX2, on Windows and Linux, on one thread or many. CI compares 73
   scenes with numbers written down once. `World.fingerprint` turns the state into one number to
-  compare. **Another version may give other bits:** those of 0.4.0 differ from 0.3.0. So everyone in a
-  lockstep game, and whoever replays recorded input, needs the same version of all these packages. It was
-  tested on x86-64 only. Creating things in another order is another world.
+  compare. **Another version may give other bits:** those of 0.4.0 differ from 0.3.0, and
+  0.4.1 joins the faces of a few nearly flat hulls differently. So everyone in a lockstep game, and
+  whoever replays recorded input, needs the same version of all these packages. It was tested on x86-64
+  only. Creating things in another order is another world.
 - **No allocation** in a step once the world has reached its working size. `step_with` allocates a few
   small lists each time to hand out the work.
 - **CPU:** Blood builds for x86-64 with AVX2 unless told otherwise. For older processors
@@ -167,6 +168,9 @@ from threads. A body with a box takes about 0.6 KB in 2D and 0.7 KB in 3D, a tou
 - **Against slow and simple code:** distances, contact points, hulls, masses, ray casts, overlaps.
 - **Against physics:** free fall, friction angle, pendulum, momentum, energy, bounce height, the
   weight under a tower.
+- **Hulls of hard point sets:** balls, drums, cubes, grids, slabs, needles and clusters of nearly equal
+  points, a few centimetres to 2 km across, of up to 503 points. Each hull must be closed and convex and
+  hold its points.
 - **Random worlds** in which bodies, shapes and joints come, go, jump and change, with everything
   that must hold checked after every step.
 - **Threads:** the same worlds on 1 to 40 threads, bit for bit.

@@ -8,8 +8,8 @@ the full description, the measurements and the 2D package. Based on
 ![Shapes tumble down stairs while a ball on a chain swings through a wall](https://raw.githubusercontent.com/R3DIANCE/blood-physics/main/docs/3d.gif)
 
 ```sh
-blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path physics3
-blood pkg add github:R3DIANCE/blood-physics@v0.4.0 --path core --name physics
+blood pkg add github:R3DIANCE/blood-physics@v0.4.1 --path physics3
+blood pkg add github:R3DIANCE/blood-physics@v0.4.1 --path core --name physics
 blood pkg add math
 ```
 
@@ -25,7 +25,8 @@ fn main() needs { std.sys.Stdio } fails { physics.Refused, std.sys.IoError } {
     let ground = w.add_body(physics3.BodyDef { kind: .Static, pose: physics3.Pose { p: at(0.0, -0.5, 0.0) } })?
     let _ = w.add_shape(ground, physics3.box(20.0, 0.5, 20.0), physics3.ShapeDef {})?
 
-    // Hulls are made once and shared by as many shapes as you like.
+    // Hulls are made once and shared by as many shapes as you like. Points that make no solid, or
+    // one that is too flat, are refused with `.BadShape`.
     let gem = w.add_hull(physics3.Hull.new([
         at(0.0, 0.6, 0.0), at(0.0, -0.6, 0.0), at(0.4, 0.0, 0.0), at(-0.4, 0.0, 0.0), at(0.0, 0.0, 0.4), at(0.0, 0.0, -0.4),
     ])?)?

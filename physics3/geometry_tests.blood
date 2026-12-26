@@ -40,6 +40,14 @@ fn Hull.flaw(h: Hull, points: Vec<math.Vec3>, tolerance: f32) -> str {
         // Convex across the edge.
         let way = h.points[two.from].sub(h.points[one.from])
         if h.planes[one.face].n.cross(h.planes[two.face].n).dot(way) <= 0.0 { return "edge ${i} is not convex" }
+        // And convex within the face.
+        let side = unit(way).cross(h.planes[one.face].n)
+        let at = one.next
+        while at != i.to_u16() {
+            let beyond = side.dot(h.points[h.edges[at].from].sub(h.points[one.from]))
+            if beyond > tolerance { return "corner ${h.edges[at].from} is ${beyond} beyond a side of face ${one.face}" }
+            at = h.edges[at].next
+        }
     }
     for i in 0..v { if h.edges[h.leaves[i]].from != i { return "corner ${i} has a wrong edge" } }
     if !(h.volume > 0.0) || !(h.inner > 0.0) || h.depth(h.center) > -0.9 * h.inner { return "volume ${h.volume} inner ${h.inner}" }
@@ -71,6 +79,109 @@ test "random hulls hold their points" (seed: u64) {
         }
     }
     assert built > 100
+}
+
+/// Point sets that are hard to make a hull of.
+fn hard_points(mut d: Dice, kind: u64) -> Vec<math.Vec3> {
+    let size = match d.below(4) { 0 => d.in(0.05, 0.3), 1 => d.in(0.3, 3.0), 2 => d.in(3.0, 60.0), _ => d.in(60.0, 900.0) }
+    let n = 4 + d.below(match d.below(4) { 0 => 12, 1 => 60, 2 => 200, _ => 500 })
+    let turn = d.quat()
+    let at = if d.below(3) == 0 { d.spot(20.0 * size) } else { math.Vec3.ZERO }
+    // From a tenth of the tolerance to a hundred times that.
+    let fine = size * match d.below(4) { 0 => 1.0e-5, 1 => 1.0e-4, 2 => 1.0e-3, _ => 1.0e-2 }
+    let out: Vec<math.Vec3> = []
+    for i in 0..n {
+        let (c, s) = physics.cos_sin(d.in(0.0, 6.28))
+        let v = match kind {
+            // A ball, a drum, a drum of regular sides.
+            0 => unit(d.spot(1.0)).scale(size)
+            1 => vec(size * c, d.in(-size, size), size * s)
+            2 => {
+                let (x, z) = physics.cos_sin((i / 2).to_f32() * 6.2831853 / (n / 2).to_f32())
+                vec(size * x, if i % 2 == 0 { size } else { -size }, size * z)
+            }
+            // The faces of a cube, and three nearly equal planes, not quite even.
+            3 => {
+                let p = d.spot(size)
+                match i % 6 { 0 => vec(size, p.y, p.z), 1 => vec(-size, p.y, p.z), 2 => vec(p.x, size, p.z), 3 => vec(p.x, -size, p.z), 4 => vec(p.x, p.y, size), _ => vec(p.x, p.y, -size) }.add(d.spot(fine))
+            }
+            4 => vec(d.in(-size, size), (i % 2).to_f32() * 0.3 * size, d.in(-size, size)).add(d.spot(fine))
+            // Clusters of nearly the same point.
+            5 => vec((i & 1).to_f32(), (i >> 1 & 1).to_f32(), (i >> 2 & 1).to_f32()).scale(size).add(d.spot(fine))
+            // Very flat and very long.
+            6 => vec(d.in(-size, size), d.in(-0.02, 0.02) * size, d.in(-size, size))
+            7 => vec(d.in(-size, size), 0.02 * size * c, 0.02 * size * s)
+            // A grid, and a shallow dome.
+            8 => vec(d.below(5).to_f32(), d.below(5).to_f32(), d.below(5).to_f32()).scale(0.4 * size).add(if n % 2 == 0 { d.spot(fine) } else { math.Vec3.ZERO })
+            _ => {
+                let r = d.in(0.0, 1.0)
+                vec(size * r * c, 0.1 * size * (1.0 - r * r) - (if i % 5 == 0 { 0.2 * size } else { 0.0 }), size * r * s)
+            }
+        }
+        out.push(rotate(turn, v).add(at))
+    }
+    move out
+}
+
+fn extent(points: Vec<math.Vec3>) -> f32 {
+    let (a, b) = (points[0], points[0])
+    for v in points {
+        a = low(a, v)
+        b = high(b, v)
+    }
+    norm(b.sub(a))
+}
+
+test "hulls of hard point sets are convex and hold their points" (seed: u64) {
+    let d = Dice { state: seed }
+    let built: u64 = 0
+    for k in 0..200u64 {
+        let points = hard_points(mut d, k % 10)
+        let r = try Hull.new(points)
+        if r is .Ok(h) {
+            built += 1
+            // More than 64 corners cannot all stay.
+            assert h.flaw(points, extent(points) * if points.len() > MAX_CORNERS { 0.05 } else { 5.0e-4 }) == ""
+        }
+    }
+    assert built > 140
+}
+
+test "hulls that once bent inwards or had a notch in a face" {
+    // The dice for each set, found by the random tests above.
+    let sets: [(u64, u64); 4] = [
+        (1, 5282209972390736543), (5, 12567808953657620004), (7, 5066909536033824542), (8, 16498812561558654067),
+    ]
+    for (kind, state) in sets {
+        let d = Dice { state: state }
+        let points = hard_points(mut d, kind)
+        assert Hull.new(points)?.flaw(points, 5.0e-4 * extent(points)) == ""
+    }
+    // A flat box of 299 points, 60 of them twice: its hull had an edge bent inwards by 0.08 degrees.
+    let d = Dice { state: 13689819007308566947 }
+    let size = d.in(0.05, 50.0)
+    let points: Vec<math.Vec3> = []
+    for i in 0..4 + d.below(300) {
+        points.push(vec(d.in(-size, size), d.in(-size, size), 0.2 * d.in(-size, size)))
+        if i % 5 == 0 { points.push(points[points.len() - 1]) }
+    }
+    assert points.len() == 359
+    assert Hull.new(points)?.flaw(points, 0.05 * extent(points)) == ""
+}
+
+test "hulls have the same bits everywhere" {
+    let d = Dice { state: 5 }
+    let print: u64 = 0
+    for k in 0..200u64 {
+        let r = try Hull.new(hard_points(mut d, k % 10))
+        if r is .Ok(h) {
+            for v in h.points { for x in [v.x, v.y, v.z] { print = std.hash.mix64(print ^ x.to_bits().to_u64()) } }
+            for p in h.planes { for x in [p.n.x, p.n.y, p.n.z, p.d] { print = std.hash.mix64(print ^ x.to_bits().to_u64()) } }
+            for e in h.edges { print = std.hash.mix64(print ^ e.from.to_u64() ^ (e.next.to_u64() << 16) ^ (e.face.to_u64() << 32)) }
+        }
+    }
+    // On every machine and in every build. Changes when the builder or the sets do.
+    assert print == 6620907610068251954
 }
 
 test "hulls from bad points are refused" {
