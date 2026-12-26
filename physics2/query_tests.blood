@@ -1,0 +1,142 @@
+namespace physics2
+
+/// Shapes of every kind, at rest anywhere.
+fn scatter_world(mut d: Dice, n: u64) -> World {
+    let w = World.new(WorldDef {})
+    for i in 0..n {
+        let b = (try w.add_body(BodyDef { kind: some_kind(i % 3), pose: d.pose(20.0) })).ok() ?? physics.BodyId.NONE
+        let s = match d.below(5) {
+            0 => circle(d.in(0.1, 2.0))
+            1 => capsule(d.spot(1.0), d.spot(1.0).add(vec(0.0, 3.0)), d.in(0.1, 1.0))
+            2 => Shape.Polygon(some_polygon(mut d, 2.0, 0.0))
+            3 => Shape.Polygon(some_polygon(mut d, 2.0, d.in(0.05, 0.4)))
+            _ => segment(d.spot(1.0), d.spot(1.0).add(vec(0.0, 3.0)))
+        }
+        let _ = add(mut w, b, s, ShapeDef { filter: physics.Filter { category: 1u64 << (i % 4) } })
+    }
+    w
+}
+
+/// How far a world point is from a shape, 0 inside.
+fn World.away(w: World, i: u32, v: math.Vec2) -> f32 {
+    let o = w.shape_at(i).outline()
+    physics.most(distance(o, Outline.point(w.bodies[w.shapes[i].body].pose.undo(v)), Pose {}).distance - o.radius, 0.0)
+}
+
+test "ray casts agree with walking along the ray" (seed: u64) {
+    let d = Dice { state: seed + 21 }
+    let w = scatter_world(mut d, 60)
+    let hits: u64 = 0
+    for k in 0..150u64 {
+        let from = d.spot(25.0)
+        let to = if k % 10 == 0 { from.add(vec(30.0, 0.0)) } else { d.spot(25.0) }
+        let lens = physics.Lens { mask: if k % 3 == 0 { 3u64 } else { 15 } }
+        let all: Vec<RayHit> = []
+        w.ray_cast_all(from, to, lens, mut all)
+        // Every shape the walk meets is in the list, not later than the walk found it.
+        let steps: u64 = 2000
+        let step = norm(to.sub(from)) / steps.to_f32()
+        for i in 0..60u32 {
+            if !lens.sees(w.shapes[i].filter) { continue }
+            let nearest = std.f32.MAX
+            for s in 0..steps + 1 { nearest = physics.least(nearest, w.away(i, mix(from, to, s.to_f32() / steps.to_f32()))) }
+            let hit: Option<RayHit> = .None
+            for h in all { if h.shape.index() == i { hit = .Some(h) } }
+            match hit {
+                .Some(h) => {
+                    assert w.away(i, h.point) < 0.002
+                    if h.fraction > 0.0 { assert near(norm(h.normal), 1.0, 1.0e-3) && h.normal.dot(to.sub(from)) <= 1.0e-3 }
+                    // Nothing of the shape lies before the hit.
+                    let last = (h.fraction * steps.to_f32()).to_u64()
+                    if last > 1 { for s in 0..last - 1 { assert w.away(i, mix(from, to, s.to_f32() / steps.to_f32())) > 0.0 } }
+                }
+                .None => assert nearest > 0.0 || w.shapes[i].form is .Segment || nearest > -step
+            }
+            if hit is .None && nearest == 0.0 && !(w.shapes[i].form is .Segment) { assert false }
+        }
+        for h in 1..all.len() { assert all[h - 1].fraction <= all[h].fraction }
+        match w.ray_cast(from, to, lens) {
+            .Some(h) => {
+                hits += 1
+                assert all.len() > 0 && all[0] == h
+            }
+            .None => assert all.len() == 0
+        }
+    }
+    assert hits > 60
+}
+
+test "overlaps agree with testing every shape" (seed: u64) {
+    let d = Dice { state: seed + 22 }
+    let w = scatter_world(mut d, 80)
+    let found: u64 = 0
+    for _ in 0..200u64 {
+        let s = Shape.Polygon(some_polygon(mut d, 2.0, d.in(0.0, 0.5)))
+        let at = d.pose(20.0)
+        let out: Vec<physics.ShapeId> = []
+        w.overlap(s, at, physics.Lens {}, mut out)
+        found += out.len()
+        for i in 0..80u32 {
+            let o = w.shape_at(i).outline()
+            let mine = s.outline()
+            let g = distance(moved(mine, at), moved(o, w.bodies[w.shapes[i].body].pose), Pose {}).distance - o.radius - mine.radius
+            let is_in = false
+            for h in out { if h.index() == i { is_in = true } }
+            if g.abs() > 1.0e-3 { assert is_in == (g < 0.0) }
+        }
+        let p = d.spot(20.0)
+        let at_p: Vec<physics.ShapeId> = []
+        w.at_point(p, physics.Lens {}, mut at_p)
+        for i in 0..80u32 {
+            let far = w.away(i, p)
+            let is_in = false
+            for h in at_p { if h.index() == i { is_in = true } }
+            if is_in { assert far < 1.0e-3 } else if !(w.shapes[i].form is .Segment) { assert far > 0.0 || w.shapes[i].form is .Polygon || w.shapes[i].form is .Circle }
+        }
+    }
+    assert found > 100
+}
+
+test "a cast shape stops at the first obstacle" (seed: u64) {
+    let d = Dice { state: seed + 23 }
+    let w = scatter_world(mut d, 60)
+    let hits: u64 = 0
+    for _ in 0..200u64 {
+        let s = Shape.Polygon(some_polygon(mut d, 0.6, d.in(0.0, 0.3)))
+        let at = d.pose(22.0)
+        let way = d.spot(30.0)
+        let end: f32 = 1.0
+        if w.shape_cast(s, at, way, physics.Lens {}) is .Some(h) {
+            hits += 1
+            end = h.fraction
+            if end > 0.0 { assert w.away(h.shape.index(), h.point) < 0.012 && h.normal.dot(way) < 0.0 }
+        }
+        // Before the hit it overlaps nothing.
+        for k in 0..50u64 {
+            let out: Vec<physics.ShapeId> = []
+            w.overlap(s, Pose { p: along(at.p, end * k.to_f32() / 50.0, way), q: at.q }, physics.Lens {}, mut out)
+            assert out.len() == 0 || end == 0.0
+        }
+    }
+    assert hits > 60
+}
+
+struct Counter { lines: u64, circles: u64 }
+impl Pen for Counter {
+    fn line(mut p: Counter, _: math.Vec2, _: math.Vec2, _: Ink) { p.lines += 1 }
+    fn circle(mut p: Counter, _: math.Vec2, _: f32, _: Ink) { p.circles += 1 }
+}
+
+test "drawing visits everything" {
+    let w = World.new(WorldDef {})
+    let g = ground(mut w, ShapeDef {})
+    let b = put(mut w, .Dynamic, 0.0, 0.5)
+    let _ = add(mut w, b, circle(0.5), ShapeDef {})
+    run(mut w, 10)
+    let pen = Counter { lines: 0, circles: 0 }
+    w.draw(mut pen)
+    assert pen.lines == 5 && pen.circles == 2
+    let out: Vec<ContactView> = []
+    w.contacts_of(b, mut out)
+    assert out.len() == 1 && (out[0].a == g || out[0].b == g) && out[0].count == 1 && near(out[0].points[0].y, 0.0, 0.01)
+}

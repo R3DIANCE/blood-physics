@@ -1,0 +1,21 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "ecs"
+      url: "https://github.com/R3DIANCE/blood-ecs.git"
+      version: "0.1.2"
+      ref: "refs/tags/v0.1.2"
+      commit: "5e72802eb5acae95722afdadd6829c3115e07697"
+      hash: "blake3:3a7c0ffdcd55d9635bbbf303f52dc76e5f6ae25e888c4ec401c0386bb78edb9e"
+    }
+    LockedDep {
+      name: "math"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:a247409ef2057f306b9f446a59cc955dbf649ede6fa98bf9fd74aff0de1b12da"
+      path: "pkg/math"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+/// `Pool`: values that keep their number until they are given back.
+namespace physics
+
+pub struct Pool<T> {
+    pub items: Vec<T>
+    priv free: Vec<u32>
+}
+
+pub fn Pool.new<T>() -> Pool<T> { Pool<T> { items: [], free: [] } }
+
+/// Stores `x` and returns its number. The number given back last is used first.
+pub fn Pool.put<T: Copy>(mut p: Pool<T>, move x: T) -> u32 {
+    let n = p.free.len()
+    if n > 0 {
+        let i = p.free[n - 1]
+        p.free.truncate(n - 1)
+        p.items[i] = move x
+        return i
+    }
+    p.items.push(move x)
+    (p.items.len() - 1).to_u32()
+}
+
+pub fn Pool.give<T>(mut p: Pool<T>, i: u32) { p.free.push(i) }
+
+/// How many values are stored.
+@inline
+pub fn Pool.live<T>(p: Pool<T>) -> u64 { p.items.len() - p.free.len() }
+
+pub fn Pool.bytes<T>(p: Pool<T>) -> u64 { p.items.cap() * std.mem.size_of<T>() + p.free.cap() * 4 }

@@ -1,0 +1,350 @@
+namespace physics2
+
+struct Dice { state: u64 }
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    std.hash.mix64(d.state)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { (d.next() >> 11) % n }
+fn Dice.unit(mut d: Dice) -> f32 { (d.next() >> 40).to_f32() / 16777216.0 }
+/// Between `lo` and `hi`.
+fn Dice.in(mut d: Dice, lo: f32, hi: f32) -> f32 { lo + d.unit() * (hi - lo) }
+fn Dice.spot(mut d: Dice, r: f32) -> math.Vec2 { vec(d.in(-r, r), d.in(-r, r)) }
+fn Dice.pose(mut d: Dice, r: f32) -> Pose { Pose { p: d.spot(r), q: Rot.new(d.in(-3.0, 3.0)) } }
+
+/// Random points in a square; not every set makes a polygon.
+fn some_polygon(mut d: Dice, size: f32, radius: f32) -> Polygon {
+    loop {
+        let points: Vec<math.Vec2> = []
+        for _ in 0..3 + d.below(6) { points.push(d.spot(size)) }
+        let s = catch_shape(points, radius)
+        if s is .Some(.Polygon(p)) { return p }
+    }
+}
+
+fn catch_shape(points: Vec<math.Vec2>, radius: f32) -> Option<Shape> { (try rounded_polygon(points, radius)).ok() }
+
+fn near(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+
+/// The distance from a point to the boundary-or-inside of an outline, the slow way.
+fn point_to_outline(o: Outline, v: math.Vec2) -> f32 {
+    if o.count == 1 { return norm(v.sub(o.points[0])) }
+    let best = std.f32.MAX
+    let inside = o.count > 2
+    for i in 0..o.count {
+        let a = o.points[i]
+        let b = o.points[(i + 1) % o.count]
+        if cross(b.sub(a), v.sub(a)) < 0.0 { inside = false }
+        best = physics.least(best, norm(nearest_on(a, b, v).sub(v)))
+    }
+    if inside { 0.0 } else { best }
+}
+
+/// Two convex shapes that do not overlap are closest at a corner of one of them.
+fn slow_distance(a: Outline, b: Outline) -> f32 {
+    let best = std.f32.MAX
+    for i in 0..a.count { best = physics.least(best, point_to_outline(b, a.points[i])) }
+    for i in 0..b.count { best = physics.least(best, point_to_outline(a, b.points[i])) }
+    best
+}
+
+fn crosses(a: Outline, b: Outline) -> bool {
+    // Separating axis over the normals of both, for outlines with an inside.
+    for i in 0..a.count {
+        let e = right_of(a.points[(i + 1) % a.count].sub(a.points[i]))
+        let least = std.f32.MAX
+        for j in 0..b.count { least = physics.least(least, e.dot(b.points[j].sub(a.points[i]))) }
+        if least > 0.0 { return false }
+    }
+    for i in 0..b.count {
+        let e = right_of(b.points[(i + 1) % b.count].sub(b.points[i]))
+        let least = std.f32.MAX
+        for j in 0..a.count { least = physics.least(least, e.dot(a.points[j].sub(b.points[i]))) }
+        if least > 0.0 { return false }
+    }
+    true
+}
+
+fn moved(o: Outline, at: Pose) -> Outline {
+    let m = o
+    for i in 0..m.count { m.points[i] = at.apply(o.points[i]) }
+    m
+}
+
+test "a hull is convex, counterclockwise and contains its points" (seed: u64) {
+    let d = Dice { state: seed }
+    for _ in 0..300u64 {
+        let points: Vec<math.Vec2> = []
+        for _ in 0..3 + d.below(6) { points.push(d.spot(2.0)) }
+        let s = catch_shape(points, 0.0)
+        if s is .Some(.Polygon(p)) {
+            assert p.len() >= 3 && p.len() <= 8
+            for i in 0..p.len() {
+                let e = p.corner((i + 1) % p.len()).sub(p.corner(i))
+                let f = p.corner((i + 2) % p.len()).sub(p.corner((i + 1) % p.len()))
+                assert cross(e, f) > 0.0
+                assert near(norm(p.normal(i)), 1.0, 1.0e-6)
+                assert near(p.normal(i).dot(e), 0.0, 1.0e-5)
+                // Corners that hardly bend are dropped, so a point may be outside by that much.
+                for v in points { assert p.normal(i).dot(v.sub(p.corner(i))) < 8.0 * physics.SLOP }
+            }
+            assert (try Shape.Polygon(p).check()).is_ok()
+        }
+    }
+}
+
+test "shapes without a size and numbers that are none are refused" {
+    let nan = 0.0f32 / 0.0
+    let inf = 1.0f32 / 0.0
+    assert (try circle(0.0).check()).is_err()
+    assert (try circle(nan).check()).is_err()
+    assert (try circle(-1.0).check()).is_err()
+    assert (try box(1.0, 0.0).check()).is_err()
+    assert (try box(inf, 1.0).check()).is_err()
+    assert (try box(-1.0, 1.0).check()).is_err()
+    assert (try box(-1.0, -1.0).check()).is_err()
+    assert (try rounded_box(1.0, 1.0, -0.1).check()).is_err()
+    assert (try capsule(vec(1.0, 1.0), vec(1.0, 1.0), 0.5).check()).is_err()
+    assert (try segment(vec(nan, 1.0), vec(1.0, 1.0)).check()).is_err()
+    assert (try box(1.0, 1.0).check()).is_ok()
+    assert (try polygon([vec(0.0, 0.0), vec(1.0, 1.0), vec(2.0, 2.0)])).is_err()
+    assert (try polygon([vec(0.0, 0.0), vec(nan, 1.0), vec(2.0, 2.0)])).is_err()
+    assert (try polygon([vec(0.0, 0.0), vec(1.0, 0.0)])).is_err()
+    assert (try polygon([vec(0.0, 0.0), vec(1.0, 0.0), vec(0.0, 1.0)])).is_ok()
+}
+
+test "mass and centre agree with counting small squares" (seed: u64) {
+    let d = Dice { state: seed + 1 }
+    let shapes = [
+        Shape.Polygon(some_polygon(mut d, 1.0, 0.0))
+        capsule(vec(-0.5, 0.2), vec(0.7, -0.1), 0.4)
+        .Circle { center: vec(0.3, -0.2), radius: 0.8 }
+        box_at(0.4, 0.7, Pose { p: vec(0.2, 0.1), q: Rot.new(0.6) }, 0.0)
+    ]
+    for s in shapes {
+        let area: f64 = 0.0
+        let cx: f64 = 0.0
+        let cy: f64 = 0.0
+        let about: f64 = 0.0
+        let n: u64 = 400
+        let cell = 4.0f32 / n.to_f32()
+        for i in 0..n {
+            for j in 0..n {
+                let v = vec(-2.0 + (i.to_f32() + 0.5) * cell, -2.0 + (j.to_f32() + 0.5) * cell)
+                if s.has_point(v) {
+                    area += 1.0
+                    cx += v.x.to_f64()
+                    cy += v.y.to_f64()
+                    about += v.length_sq().to_f64()
+                }
+            }
+        }
+        let c = vec((cx / area).to_f32(), (cy / area).to_f32())
+        let mass = area.to_f32() * cell * cell * 2.0
+        let inertia = about.to_f32() * cell * cell * 2.0 - mass * c.dot(c)
+        let m = s.mass(2.0)
+        assert near(m.mass, mass, 0.02 * mass + 0.01)
+        assert near(m.center.x, c.x, 0.01) && near(m.center.y, c.y, 0.01)
+        assert near(m.inertia, inertia, 0.03 * inertia + 0.01)
+    }
+}
+
+test "distances agree with the slow way" (seed: u64) {
+    let d = Dice { state: seed + 2 }
+    let apart: u64 = 0
+    for _ in 0..1500u64 {
+        let a = some_polygon(mut d, 1.0, 0.0).outline()
+        let b = match d.below(3) {
+            0 => some_polygon(mut d, 1.0, 0.0).outline()
+            1 => Outline.point(d.spot(1.0))
+            _ => some_polygon(mut d, 0.3, 0.0).outline()
+        }
+        let at = d.pose(2.0)
+        let g = distance(a, b, at)
+        let w = moved(b, at)
+        if b.count > 1 && crosses(a, w) {
+            assert g.distance < 1.0e-4
+        } else {
+            apart += 1
+            assert near(g.distance, slow_distance(a, w), 2.0e-4)
+            if g.distance > 0.001 {
+                assert near(norm(g.normal), 1.0, 1.0e-5)
+                // The points are on the shapes and the normal goes from A to B.
+                assert near(point_to_outline(a, g.a), 0.0, 1.0e-4)
+                assert near(point_to_outline(w, g.b), 0.0, 1.0e-4)
+                assert near(g.b.sub(g.a).dot(g.normal), g.distance, 1.0e-3 * g.distance + 1.0e-5)
+            }
+        }
+    }
+    assert apart > 300
+}
+
+test "a sweep stops before the first overlap and not much before" (seed: u64) {
+    let d = Dice { state: seed + 3 }
+    let hits: u64 = 0
+    for _ in 0..400u64 {
+        let a = some_polygon(mut d, 0.5, 0.0).outline()
+        let b = some_polygon(mut d, 0.3, 0.0).outline()
+        let from = d.pose(3.0)
+        let sa = Sweep {}
+        let sb = Sweep {
+            local: d.spot(0.2), c0: from.p, c1: from.p.add(d.spot(6.0)), q0: from.q, q1: from.q.mul(Rot.new(d.in(-0.78, 0.78))),
+        }
+        if distance(a, b, Sweep.pose_at(sb, 0.0)).distance < 0.01 { continue }
+        let t = first_touch(a, sa, b, sb, 1.0)
+        let end = t ?? 1.0
+        for k in 0..60u64 {
+            assert distance(a, b, Sweep.pose_at(sb, end * k.to_f32() / 60.0)).distance > 0.0
+        }
+        if t is .Some(at) {
+            hits += 1
+            assert near(distance(a, b, Sweep.pose_at(sb, at)).distance, physics.SLOP, 0.3 * physics.SLOP)
+        }
+    }
+    assert hits > 20
+}
+
+test "a cast shape ends up touching" (seed: u64) {
+    let d = Dice { state: seed + 4 }
+    let hits: u64 = 0
+    for _ in 0..500u64 {
+        let ra = d.in(0.0, 0.2)
+        let rb = d.in(0.0, 0.2)
+        let a = some_polygon(mut d, 0.5, ra).outline()
+        let b = some_polygon(mut d, 0.3, rb).outline()
+        let at = d.pose(3.0)
+        let way = d.spot(6.0)
+        let start = distance(a, b, at).distance - ra - rb
+        match cast_outline(a, b, at, way, 1.0) {
+            .Some(h) => {
+                hits += 1
+                let left = distance(a, b, Pose { p: along(at.p, h.fraction, way), q: at.q }).distance - ra - rb
+                if start > physics.SLOP { assert near(left, 0.0, 0.006) }
+            }
+            .None => {
+                for k in 0..40u64 {
+                    assert distance(a, b, Pose { p: along(at.p, k.to_f32() / 40.0, way), q: at.q }).distance > ra + rb - physics.SLOP
+                }
+            }
+        }
+    }
+    assert hits > 30
+}
+
+/// The gap between two outlines along `n`, negative when they overlap.
+fn gap_along(a: Outline, b: Outline, n: math.Vec2) -> f32 {
+    let hi = -std.f32.MAX
+    let lo = std.f32.MAX
+    for i in 0..a.count { hi = physics.most(hi, a.points[i].dot(n)) }
+    for i in 0..b.count { lo = physics.least(lo, b.points[i].dot(n)) }
+    lo - hi - a.radius - b.radius
+}
+
+/// What holds for every contact: a unit normal, points within reach and the smallest overlap.
+fn check_touch(a: Outline, b: Outline, t: Touch, exact: bool) {
+    let g = distance(a, b, Pose {})
+    let gap = g.distance - a.radius - b.radius
+    if gap > physics.SPECULATIVE + 1.0e-4 {
+        assert t.n == 0
+        return
+    }
+    if gap < physics.SPECULATIVE - 1.0e-4 && exact { assert t.n > 0 }
+    if t.n == 0 { return }
+    assert near(norm(t.normal), 1.0, 1.0e-4)
+    let least = std.f32.MAX
+    for i in 0..t.n { least = physics.least(least, t.gap[i]) }
+    if g.distance > 0.01 {
+        assert near(least, gap, 0.006)
+        if !exact { return }
+        assert g.normal.dot(t.normal) > 0.0
+    }
+    // Moving B out along the normal by the overlap parts them.
+    let part = -gap_along(a, b, t.normal)
+    assert near(part, -least, 0.006)
+    if g.distance <= 0.0 {
+        // No direction needs a clearly shorter way out.
+        for k in 0..64u64 {
+            let q = Rot.new(k.to_f32() * 0.0981748)
+            assert -gap_along(a, b, vec(q.c, q.s)) > part - 0.01
+        }
+    }
+    for i in 0..t.n {
+        let slack = a.radius + b.radius + t.gap[i].abs() + 0.01
+        assert point_to_outline(a, t.point[i]) < slack
+        assert point_to_outline(b, t.point[i]) < slack
+    }
+}
+
+test "polygon contacts have the smallest overlap" (seed: u64) {
+    let d = Dice { state: seed + 5 }
+    let touching: u64 = 0
+    for _ in 0..3000u64 {
+        let ra = if d.below(2) == 0 { 0.0 } else { d.in(0.0, 0.2) }
+        let rb = if d.below(2) == 0 { 0.0 } else { d.in(0.0, 0.2) }
+        let a = some_polygon(mut d, 1.0, ra)
+        let b = some_polygon(mut d, 0.6, rb)
+        let at = d.pose(1.6)
+        let t = touch_polygons(a, b, at)
+        if t.n > 0 { touching += 1 }
+        check_touch(a.outline(), moved(b.outline(), at), t, false)
+    }
+    assert touching > 500
+}
+
+test "round contacts have the smallest overlap" (seed: u64) {
+    let d = Dice { state: seed + 6 }
+    let touching: u64 = 0
+    for k in 0..3000u64 {
+        let ra = d.in(0.01, 0.3)
+        let rb = d.in(0.01, 0.3)
+        let a = Round { a: d.spot(1.0), b: d.spot(1.0), radius: ra }
+        let b = Round { a: d.spot(1.0), b: d.spot(1.0), radius: rb }
+        if norm(a.b.sub(a.a)) < 0.1 || norm(b.b.sub(b.a)) < 0.1 { continue }
+        let oa = Outline.line(a.a, a.b, ra)
+        let t = match k % 3 {
+            0 => {
+                let ob = Outline.line(b.a, b.b, rb)
+                let t = touch_rounds(a, b)
+                // Crossing lines have no shortest way out that a capsule contact promises to find.
+                if distance(oa, ob, Pose {}).distance > 0.001 { check_touch(oa, ob, t, true) }
+                t
+            }
+            1 => {
+                let t = touch_round_circle(a, b.a, rb)
+                check_touch(oa, Outline { radius: rb, ..Outline.point(b.a) }, t, true)
+                t
+            }
+            _ => {
+                let p = some_polygon(mut d, 1.0, if k % 2 == 0 { 0.0 } else { ra })
+                let t = touch_polygon_circle(p, b.a, rb)
+                check_touch(p.outline(), Outline { radius: rb, ..Outline.point(b.a) }, t, true)
+                t
+            }
+        }
+        if t.n > 0 { touching += 1 }
+    }
+    assert touching > 300
+}
+
+test "a box sliding over a flat chain never gets a sideways normal" {
+    let b = match box(0.5, 0.5) { .Polygon(p) => p, _ => Polygon {} }
+    for k in 0..400u64 {
+        let x = -1.0 + k.to_f32() * 0.01
+        for deep in 0..3u64 {
+            let at = Pose { p: vec(x, 0.5 - 0.01 * deep.to_f32()) }
+            let points: u64 = 0
+            // The chain runs from right to left, so that its right side is up.
+            for link in 0..6u64 {
+                let r = 3.0 - link.to_f32()
+                let t = touch_link_polygon(vec(r + 1.0, 0.0), vec(r, 0.0), vec(r - 1.0, 0.0), vec(r - 2.0, 0.0), b, at)
+                if t.n > 0 {
+                    assert t.normal.y > 0.999
+                    points += t.n.to_u64()
+                }
+                let c = touch_link_circle(vec(r + 1.0, 0.0), vec(r, 0.0), vec(r - 1.0, 0.0), vec(r - 2.0, 0.0), at.p, 0.5)
+                if c.n > 0 { assert c.normal.y > 0.999 }
+            }
+            assert points >= 2
+        }
+    }
+}

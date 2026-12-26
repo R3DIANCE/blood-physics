@@ -1,0 +1,483 @@
+/// Questions to a world: ray casts, shape casts, overlaps and contacts. None of them changes it.
+namespace physics3
+
+/// Where a ray or a moving shape meets something.
+@derive(Copy, Eq)
+pub struct RayHit {
+    pub shape: physics.ShapeId
+    pub body: physics.BodyId
+    pub point: math.Vec3
+    /// Out of the shape that was hit. Zero when the ray starts inside it.
+    pub normal: math.Vec3
+    /// 0 at the start, 1 at the end.
+    pub fraction: f32
+}
+
+/// The first shape on the way from `from` to `to`, or `.None`.
+pub fn World.ray_cast(w: World, from: math.Vec3, to: math.Vec3, lens: physics.Lens) -> Option<RayHit> {
+    if !is_sane(from) || !is_sane(to) { return .None }
+    let best: Option<RayHit> = .None
+    let limit: f32 = 1.0
+    for t in 0..3u64 {
+        let walk = physics.Walk.new(w.trees[t])
+        let i = walk.next()
+        while i != physics.NONE {
+            let n = w.trees[t].nodes[i]
+            if ray_meets_box(from, to, limit, n.bounds) {
+                if n.is_leaf() {
+                    if w.cast_at(n.right, from, to, limit, lens) is .Some(h) {
+                        // Of two at the same place the lower slot wins, whatever the tree looks like.
+                        let is_nearer = match best {
+                            .Some(b) => h.fraction < b.fraction || (h.fraction == b.fraction && h.shape.index() < b.shape.index())
+                            .None => true
+                        }
+                        if is_nearer {
+                            limit = h.fraction
+                            best = .Some(h)
+                        }
+                    }
+                } else {
+                    let l = w.trees[t].nodes[n.left].bounds
+                    let r = w.trees[t].nodes[n.right].bounds
+                    let way = to.sub(from)
+                    // The nearer child first, so that the other is often skipped.
+                    if l.lo.add(l.hi).sub(r.lo.add(r.hi)).dot(way) <= 0.0 { walk.open(n.left, n.right) } else { walk.open(n.right, n.left) }
+                }
+            }
+            i = walk.next()
+        }
+    }
+    best
+}
+
+/// Appends every shape on the way, nearest first.
+pub fn World.ray_cast_all(w: World, from: math.Vec3, to: math.Vec3, lens: physics.Lens, mut out: Vec<RayHit>) {
+    if !is_sane(from) || !is_sane(to) { return }
+    let start = out.len()
+    for t in 0..3u64 {
+        let walk = physics.Walk.new(w.trees[t])
+        let i = walk.next()
+        while i != physics.NONE {
+            let n = w.trees[t].nodes[i]
+            if ray_meets_box(from, to, 1.0, n.bounds) {
+                if n.is_leaf() {
+                    if w.cast_at(n.right, from, to, 1.0, lens) is .Some(h) {
+                        out.push(h)
+                        let k = out.len() - 1
+                        while k > start && (out[k - 1].fraction > h.fraction || (out[k - 1].fraction == h.fraction && out[k - 1].shape.index() > h.shape.index())) {
+                            out[k] = out[k - 1]
+                            k -= 1
+                        }
+                        out[k] = h
+                    }
+                } else {
+                    walk.open(n.left, n.right)
+                }
+            }
+            i = walk.next()
+        }
+    }
+}
+
+fn World.cast_at(w: World, i: u32, from: math.Vec3, to: math.Vec3, limit: f32, lens: physics.Lens) -> Option<RayHit> {
+    let row = w.shapes[i]
+    if (row.flags & SENSOR) != 0 || !lens.sees(row.filter) { return .None }
+    let body = physics.BodyId.of(w.body_slots, row.body)
+    if body == lens.skip { return .None }
+    let pose = w.bodies[row.body].pose
+    match w.ray_at(row, pose.undo(from), pose.undo(to), limit) {
+        .Some(h) => .Some(RayHit {
+            shape: physics.ShapeId.of(w.shape_slots, i), body: body, point: mix(from, to, h.fraction), normal: rotate(pose.q, h.normal),
+            fraction: h.fraction,
+        })
+        .None => .None
+    }
+}
+
+/// Whether the line from `a` towards `b` crosses the box within `limit` of the way.
+@inline
+fn ray_meets_box(a: math.Vec3, b: math.Vec3, limit: f32, box: Aabb) -> bool {
+    let d = b.sub(a)
+    let half = box.hi.sub(box.lo).scale(0.5)
+    let e = along(a, limit, d)
+    if physics.most(a.x, e.x) < box.lo.x || physics.least(a.x, e.x) > box.hi.x { return false }
+    if physics.most(a.y, e.y) < box.lo.y || physics.least(a.y, e.y) > box.hi.y { return false }
+    if physics.most(a.z, e.z) < box.lo.z || physics.least(a.z, e.z) > box.hi.z { return false }
+    // Seen along each axis, the box must have corners on both sides of the line.
+    let c = a.sub(box.lo.add(half))
+    let x = d.cross(c)
+    let u = vec(d.x.abs(), d.y.abs(), d.z.abs())
+    let slack = 1.0e-6 * (c.x.abs() + c.y.abs() + c.z.abs()) * (u.x + u.y + u.z)
+    x.x.abs() <= half.y * u.z + half.z * u.y + slack && x.y.abs() <= half.x * u.z + half.z * u.x + slack && x.z.abs() <= half.x * u.y + half.y * u.x + slack
+}
+
+/// Where a line in the body's frame enters a shape. A start inside is a hit at 0 without a normal.
+fn World.ray_at(w: World, row: ShapeRow, from: math.Vec3, to: math.Vec3, limit: f32) -> Option<CastHit> {
+    match row.form {
+        .Sphere => ray_sphere(w.rounds.items[row.at].a, w.rounds.items[row.at].radius, from, to, limit)
+        .Capsule => ray_capsule(w.rounds.items[row.at], from, to, limit)
+        .Hull => ray_hull(w.solids[row.at].hull, from, to, limit)
+    }
+}
+
+fn ray_sphere(center: math.Vec3, radius: f32, from: math.Vec3, to: math.Vec3, limit: f32) -> Option<CastHit> {
+    let f = from.sub(center)
+    if f.dot(f) <= radius * radius { return .Some(CastHit { fraction: 0.0, point: from, normal: math.Vec3.ZERO }) }
+    let d = to.sub(from)
+    let dd = d.dot(d)
+    if dd == 0.0 { return .None }
+    // The point of the line nearest to the centre, then back along it.
+    let t = -f.dot(d) / dd
+    let c = along(f, t, d)
+    let rest = radius * radius - c.dot(c)
+    if rest < 0.0 { return .None }
+    let hit = t - (rest / dd).sqrt()
+    if hit < 0.0 || hit > limit { return .None }
+    let p = along(f, hit, d)
+    .Some(CastHit { fraction: hit, point: center.add(p), normal: unit(p) })
+}
+
+/// The tube of a capsule and the balls at its ends.
+fn ray_capsule(r: Round, from: math.Vec3, to: math.Vec3, limit: f32) -> Option<CastHit> {
+    if nearest_on(r.a, r.b, from).distance_sq(from) <= r.radius * r.radius {
+        return .Some(CastHit { fraction: 0.0, point: from, normal: math.Vec3.ZERO })
+    }
+    let best: Option<CastHit> = .None
+    let near = limit
+    let u = unit(r.b.sub(r.a))
+    let length = r.b.sub(r.a).dot(u)
+    let d = to.sub(from)
+    let f = from.sub(r.a)
+    // Seen along the axis the tube is a circle.
+    let flat_d = along(d, -d.dot(u), u)
+    let flat_f = along(f, -f.dot(u), u)
+    let dd = flat_d.dot(flat_d)
+    if dd > 1.0e-12 * d.dot(d) {
+        let t = -flat_f.dot(flat_d) / dd
+        let c = along(flat_f, t, flat_d)
+        let rest = r.radius * r.radius - c.dot(c)
+        if rest < 0.0 { return .None }
+        let hit = t - (rest / dd).sqrt()
+        if hit >= 0.0 && hit <= near {
+            let p = along(f, hit, d)
+            let at = p.dot(u)
+            if at >= 0.0 && at <= length {
+                near = hit
+                best = .Some(CastHit { fraction: hit, point: r.a.add(p), normal: unit(along(p, -at, u)) })
+            }
+        }
+    }
+    for end in [r.a, r.b] {
+        if ray_sphere(end, r.radius, from, to, near) is .Some(h) {
+            near = h.fraction
+            best = .Some(h)
+        }
+    }
+    best
+}
+
+fn ray_hull(h: Hull, from: math.Vec3, to: math.Vec3, limit: f32) -> Option<CastHit> {
+    let d = to.sub(from)
+    let lo: f32 = 0.0
+    let hi = limit
+    let normal = math.Vec3.ZERO
+    for p in h.planes {
+        let room = -p.gap(from)
+        let speed = p.n.dot(d)
+        if speed == 0.0 {
+            if room < 0.0 { return .None }
+        } else {
+            let t = room / speed
+            if speed < 0.0 && t > lo {
+                lo = t
+                normal = p.n
+            } else if speed > 0.0 && t < hi {
+                hi = t
+            }
+        }
+        if hi < lo { return .None }
+    }
+    .Some(CastHit { fraction: lo, point: along(from, lo, d), normal: normal })
+}
+
+/// How far a shape of the world is from something else at `at` in its body's frame. Radii are not
+/// taken off; the second number is that of the shape.
+fn World.gap_to<B: Cloud>(w: World, row: ShapeRow, b: B, at: Pose) -> (Gap, f32) {
+    if row.form is .Hull { return (distance<Hull, B>(w.solids[row.at].hull, b, at), 0.0) }
+    let r = w.rounds.items[row.at]
+    (distance<Few, B>(r.few(), b, at), r.radius)
+}
+
+/// The points of a shape that is not a hull, and its radius.
+fn Shape.few(s: Shape) -> (Few, f32) {
+    match s {
+        .Sphere { center, radius } => (Few.point(center), radius)
+        .Capsule { a, b, radius } => (Few.line(a, b), radius)
+        .Box { half, at } => (Few.box(half, at), 0.0)
+        .Hull(_) => (Few.point(math.Vec3.ZERO), 0.0)
+    }
+}
+
+/// Whether a shape of the world overlaps `s` at `at` in its body's frame.
+fn World.overlaps_shape(w: World, row: ShapeRow, s: Shape, at: Pose) -> bool {
+    if s is .Hull(id) {
+        let (g, r) = w.gap_to<Hull>(row, w.solids[id.slot].hull, at)
+        return g.distance <= r
+    }
+    let (few, radius) = s.few()
+    let (g, r) = w.gap_to<Few>(row, few, at)
+    g.distance <= r + radius
+}
+
+fn World.cast_against(w: World, row: ShapeRow, s: Shape, at: Pose, way: math.Vec3, limit: f32) -> Option<CastHit> {
+    if s is .Hull(id) {
+        if row.form is .Hull { return cast_cloud<Hull, Hull>(w.solids[row.at].hull, 0.0, w.solids[id.slot].hull, 0.0, at, way, limit) }
+        let r = w.rounds.items[row.at]
+        return cast_cloud<Few, Hull>(r.few(), r.radius, w.solids[id.slot].hull, 0.0, at, way, limit)
+    }
+    let (few, radius) = s.few()
+    if row.form is .Hull { return cast_cloud<Hull, Few>(w.solids[row.at].hull, 0.0, few, radius, at, way, limit) }
+    let r = w.rounds.items[row.at]
+    cast_cloud<Few, Few>(r.few(), r.radius, few, radius, at, way, limit)
+}
+
+/// The box around a shape that need not be on a body.
+fn World.shape_bounds(w: World, s: Shape, at: Pose) -> Aabb {
+    match s {
+        .Hull(id) => hull_bounds(w.solids[id.slot].hull, at)
+        _ => {
+            let (few, radius) = s.few()
+            let lo = at.apply(few.p[0])
+            let hi = lo
+            for i in 1..few.n {
+                let v = at.apply(few.p[i])
+                lo = low(lo, v)
+                hi = high(hi, v)
+            }
+            Aabb { lo: lo, hi: hi }.grow(radius)
+        }
+    }
+}
+
+fn World.can_ask(w: World, s: Shape, at: Pose) -> bool {
+    if (try s.check()).is_err() || !is_pose(at) { return false }
+    match s {
+        .Hull(id) => w.has_hull(id)
+        _ => true
+    }
+}
+
+/// Appends the shapes that overlap `shape` at `at`.
+pub fn World.overlap(w: World, shape: Shape, at: Pose, lens: physics.Lens, mut out: Vec<physics.ShapeId>) {
+    if !w.can_ask(shape, at) { return }
+    let area = w.shape_bounds(shape, at)
+    for t in 0..3u64 {
+        let walk = physics.Walk.new(w.trees[t])
+        let i = walk.next()
+        while i != physics.NONE {
+            let n = w.trees[t].nodes[i]
+            if physics.Bounds.overlaps<Aabb>(n.bounds, area) {
+                if n.is_leaf() {
+                    if w.is_seen(n.right, lens) {
+                        let row = w.shapes[n.right]
+                        if w.overlaps_shape(row, shape, w.bodies[row.body].pose.to(at)) { out.push(physics.ShapeId.of(w.shape_slots, n.right)) }
+                    }
+                } else {
+                    walk.open(n.left, n.right)
+                }
+            }
+            i = walk.next()
+        }
+    }
+}
+
+/// Appends the shapes whose boxes overlap the box. Faster than [[World.overlap]], and it may
+/// report shapes a few centimetres away.
+pub fn World.overlap_box(w: World, area: Aabb, lens: physics.Lens, mut out: Vec<physics.ShapeId>) {
+    if !is_sane(area.lo) || !is_sane(area.hi) { return }
+    for t in 0..3u64 {
+        let walk = physics.Walk.new(w.trees[t])
+        let i = walk.next()
+        while i != physics.NONE {
+            let n = w.trees[t].nodes[i]
+            if physics.Bounds.overlaps<Aabb>(n.bounds, area) {
+                if n.is_leaf() {
+                    if w.is_seen(n.right, lens) { out.push(physics.ShapeId.of(w.shape_slots, n.right)) }
+                } else {
+                    walk.open(n.left, n.right)
+                }
+            }
+            i = walk.next()
+        }
+    }
+}
+
+@inline
+fn World.is_seen(w: World, i: u32, lens: physics.Lens) -> bool {
+    let row = w.shapes[i]
+    (row.flags & SENSOR) == 0 && lens.sees(row.filter) && !(lens.skip.is_live(w.body_slots) && lens.skip.index() == row.body)
+}
+
+/// The shapes that contain a point.
+pub fn World.at_point(w: World, point: math.Vec3, lens: physics.Lens, mut out: Vec<physics.ShapeId>) {
+    if !is_sane(point) { return }
+    let start = out.len()
+    w.overlap_box(Aabb { lo: point, hi: point }, lens, mut out)
+    let kept = start
+    for k in start..out.len() {
+        let i = out[k].index()
+        if w.has_point(w.shapes[i], w.bodies[w.shapes[i].body].pose.undo(point)) {
+            out[kept] = out[k]
+            kept += 1
+        }
+    }
+    out.truncate(kept)
+}
+
+fn World.has_point(w: World, row: ShapeRow, v: math.Vec3) -> bool {
+    if row.form is .Hull { return w.solids[row.at].hull.depth(v) <= 0.0 }
+    let r = w.rounds.items[row.at]
+    nearest_on(r.a, r.b, v).distance_sq(v) <= r.radius * r.radius
+}
+
+/// Moves `shape` from `at` by `way` without turning it and returns the first thing it touches.
+/// It stops about 5 mm early. Something it overlaps at the start is a hit at 0 without a normal.
+pub fn World.shape_cast(w: World, shape: Shape, at: Pose, way: math.Vec3, lens: physics.Lens) -> Option<RayHit> {
+    if !w.can_ask(shape, at) || !is_sane(way) { return .None }
+    let best: Option<RayHit> = .None
+    let limit: f32 = 1.0
+    let area = w.shape_bounds(shape, at).grow(physics.SLOP)
+    let half = area.hi.sub(area.lo).scale(0.5)
+    let from = area.lo.add(half)
+    let to = from.add(way)
+    for t in 0..3u64 {
+        let walk = physics.Walk.new(w.trees[t])
+        let i = walk.next()
+        while i != physics.NONE {
+            let n = w.trees[t].nodes[i]
+            if ray_meets_box(from, to, limit, Aabb { lo: n.bounds.lo.sub(half), hi: n.bounds.hi.add(half) }) {
+                if n.is_leaf() {
+                    if w.is_seen(n.right, lens) {
+                        let pose = w.bodies[w.shapes[n.right].body].pose
+                        if w.cast_against(w.shapes[n.right], shape, pose.to(at), unrotate(pose.q, way), limit) is .Some(h) {
+                            let id = physics.ShapeId.of(w.shape_slots, n.right)
+                            let is_nearer = match best {
+                                .Some(b) => h.fraction < b.fraction || (h.fraction == b.fraction && id.index() < b.shape.index())
+                                .None => true
+                            }
+                            if is_nearer {
+                                limit = h.fraction
+                                best = .Some(RayHit {
+                                    shape: id, body: physics.BodyId.of(w.body_slots, w.shapes[n.right].body), point: pose.apply(h.point),
+                                    normal: rotate(pose.q, h.normal), fraction: h.fraction,
+                                })
+                            }
+                        }
+                    }
+                } else {
+                    walk.open(n.left, n.right)
+                }
+            }
+            i = walk.next()
+        }
+    }
+    best
+}
+
+/// Two touching shapes and where they touch.
+@derive(Copy)
+pub struct ContactView {
+    pub a: physics.ShapeId
+    pub b: physics.ShapeId
+    /// From `a` to `b`.
+    pub normal: math.Vec3
+    /// The world points, `count` of them.
+    pub points: [math.Vec3; 4]
+    /// Newton seconds per substep that press the shapes apart.
+    pub impulses: [f32; 4]
+    pub count: u32
+}
+
+/// Appends the contacts in which shapes of the body touch others.
+pub fn World.contacts_of(w: World, id: physics.BodyId, mut out: Vec<ContactView>) {
+    if !id.is_live(w.body_slots) { return }
+    let at = w.net.nodes[id.index()].contacts
+    while at != 0 {
+        let e = (at - 1) >> 1
+        if w.net.contacts[e].binds { out.push(w.contact_view(e)) }
+        at = w.net.contacts[e].next[(at - 1) & 1]
+    }
+}
+
+fn World.contact_view(w: World, e: u32) -> ContactView {
+    let c = w.contacts[e]
+    let pair = w.shape_pair(c)
+    let from = w.bodies[w.net.contacts[e].a].center
+    let v = ContactView { a: pair.a, b: pair.b, normal: c.normal, points: [math.Vec3.ZERO; 4], impulses: [0.0; 4], count: 0 }
+    for i in 0..c.n {
+        // Points of a tilted face that are still far off are only for the solver.
+        if c.p[i].gap > physics.SPECULATIVE { continue }
+        v.points[v.count] = from.add(c.p[i].ra)
+        v.impulses[v.count] = c.p[i].normal
+        v.count += 1
+    }
+    v
+}
+
+/// What a line of a debug picture belongs to, to choose its colour.
+@derive(Copy, Eq, Show)
+pub enum Ink { Static, Kinematic, Awake, Asleep, Sensor, Joint, Contact }
+
+/// Draws lines and spheres; you write one for your renderer. See [[World.draw]].
+pub trait Pen {
+    fn line(mut p: Self, a: math.Vec3, b: math.Vec3, ink: Ink);
+    fn sphere(mut p: Self, center: math.Vec3, radius: f32, ink: Ink);
+}
+
+/// Draws every shape, joint and contact point with your pen, for debugging.
+pub fn World.draw<P: Pen>(w: World, mut pen: P) {
+    for i in 0..w.shapes.len() {
+        if !w.shape_slots.is_used(i.to_u32()) { continue }
+        let row = w.shapes[i]
+        let ink = if (row.flags & SENSOR) != 0 { Ink.Sensor } else {
+            match w.net.nodes[row.body].kind {
+                .Static => Ink.Static
+                .Kinematic => Ink.Kinematic
+                .Dynamic => if w.net.is_awake(row.body) { Ink.Awake } else { Ink.Asleep }
+            }
+        }
+        let pose = w.bodies[row.body].pose
+        if row.form is .Hull {
+            let edges = w.solids[row.at].hull.edges.len() / 2
+            for k in 0..edges {
+                let h = w.solids[row.at].hull.edges[2 * k].from
+                let o = w.solids[row.at].hull.edges[2 * k + 1].from
+                pen.line(pose.apply(w.solids[row.at].hull.points[h]), pose.apply(w.solids[row.at].hull.points[o]), ink)
+            }
+            continue
+        }
+        let r = w.rounds.items[row.at]
+        let p = pose.apply(r.a)
+        pen.sphere(p, r.radius, ink)
+        if row.form is .Sphere { continue }
+        let q = pose.apply(r.b)
+        pen.sphere(q, r.radius, ink)
+        let u = across(unit(q.sub(p))).scale(r.radius)
+        let v = unit(q.sub(p)).cross(u)
+        for side in [u, u.neg(), v, v.neg()] { pen.line(p.add(side), q.add(side), ink) }
+    }
+    for i in 0..w.joints.len() {
+        if !w.joint_slots.is_used(i.to_u32()) { continue }
+        let d = w.joints[i].def
+        let a = w.bodies[d.a.index()].pose
+        let b = w.bodies[d.b.index()].pose
+        pen.line(a.p, a.apply(d.at_a.p), .Joint)
+        pen.line(a.apply(d.at_a.p), b.apply(d.at_b.p), .Joint)
+        pen.line(b.apply(d.at_b.p), b.p, .Joint)
+    }
+    for e in 0..w.contacts.len() {
+        if !w.contact_slots.is_used(e.to_u32()) || !w.net.contacts[e].binds { continue }
+        let c = w.contact_view(e.to_u32())
+        for k in 0..c.count { pen.sphere(c.points[k], 0.02, .Contact) }
+    }
+}

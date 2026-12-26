@@ -1,0 +1,261 @@
+namespace physics
+
+@derive(Copy, Eq, Show)
+struct Flat { x0: f32 = 0.0, y0: f32 = 0.0, x1: f32 = 0.0, y1: f32 = 0.0 }
+
+impl Bounds for Flat {
+    @inline fn union(a: Flat, b: Flat) -> Flat { Flat { x0: least(a.x0, b.x0), y0: least(a.y0, b.y0), x1: most(a.x1, b.x1), y1: most(a.y1, b.y1) } }
+    @inline fn cost(a: Flat) -> f32 { a.x1 - a.x0 + a.y1 - a.y0 }
+    @inline fn overlaps(a: Flat, b: Flat) -> bool { a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1 }
+    @inline fn contains(a: Flat, b: Flat) -> bool { a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1 }
+    @inline fn middle(a: Flat, axis: u32) -> f32 { if axis == 0 { a.x0 + a.x1 } else { a.y0 + a.y1 } }
+    @inline fn axes(_: Flat) -> u32 { 2 }
+}
+
+struct Dice { state: u64 }
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    std.hash.mix64(d.state)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { (d.next() >> 11) % n }
+fn Dice.unit(mut d: Dice) -> f32 { (d.next() >> 40).to_f32() / 16777216.0 }
+
+fn some_box(mut d: Dice) -> Flat {
+    let x = d.unit() * 100.0
+    let y = d.unit() * 100.0
+    Flat { x0: x, y0: y, x1: x + 0.1 + d.unit() * 3.0, y1: y + 0.1 + d.unit() * 3.0 }
+}
+
+test "a stale handle never reaches the slot's next owner" {
+    let s = Slots.new()
+    let a = s.take()
+    let old = BodyId.of(s, a)
+    assert old.is_live(s)
+    s.give(a)
+    assert !old.is_live(s)
+    let b = s.take()
+    assert b == a
+    assert !old.is_live(s)
+    assert BodyId.of(s, b).is_live(s)
+    assert !BodyId {}.is_live(s)
+    assert s.live() == 1
+}
+
+test "pairs agree with a plain list through inserts and removals" (seed: u64) {
+    let d = Dice { state: seed }
+    let p = Pairs.new()
+    let model: Map<u64, u32> = Map.new()
+    for step in 0..4000u64 {
+        let key = Pairs.key(d.below(40).to_u32(), (40 + d.below(40)).to_u32())
+        if d.below(3) == 0 {
+            p.remove(key)
+            let _ = model.remove(key)
+        } else {
+            p.insert(key, step.to_u32())
+            model.insert(key, step.to_u32())
+        }
+        assert p.len() == model.len()
+    }
+    for a in 0..40u32 {
+        for b in 40..80u32 {
+            let key = Pairs.key(b, a)
+            assert p.find(key) == (model.get_cloned(key) ?? NONE)
+        }
+    }
+}
+
+test "keys are sorted as std sorts them" (seed: u64) {
+    let x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+    let spare: Vec<u64> = []
+    for n in [0u64, 1, 2, 48, 49, 300, 5000] {
+        let keys: Vec<u64> = []
+        for _ in 0..n {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            keys.push(Pairs.key((x % 700).to_u32(), ((x >> 20) % 70000).to_u32()))
+        }
+        let other = keys.clone()
+        other.sort()
+        sort_keys(mut keys, mut spare)
+        assert keys == other
+    }
+}
+
+test "the tree finds what a scan finds while leaves come, go, move and are rebuilt" (seed: u64) {
+    let d = Dice { state: seed + 77 }
+    let t: Tree<Flat> = Tree.new()
+    let boxes: Vec<Flat> = []
+    let nodes: Vec<u32> = []
+    let is_fresh: Vec<bool> = Vec.filled(300, true)
+    for i in 0..300u32 {
+        let b = some_box(mut d)
+        boxes.push(b)
+        nodes.push(t.insert(b, i))
+    }
+    // A second tree that stands still.
+    let still: Tree<Flat> = Tree.new()
+    let walls: Vec<Flat> = []
+    for i in 0..40u32 {
+        walls.push(some_box(mut d))
+        let _ = still.insert(walls[i], 1000 + i)
+    }
+    let work: Vec<Duo> = []
+    still.settle(mut work)
+    for round in 0..60u64 {
+        for _ in 0..20u64 {
+            let i = d.below(300)
+            let b = some_box(mut d)
+            is_fresh[i] = true
+            match d.below(4) {
+                0 => {
+                    if nodes[i] != NONE {
+                        t.remove(nodes[i])
+                        nodes[i] = NONE
+                    } else {
+                        boxes[i] = b
+                        nodes[i] = t.insert(b, i.to_u32())
+                    }
+                }
+                1 => if nodes[i] != NONE {
+                    boxes[i] = b
+                    t.reinsert(nodes[i], b)
+                }
+                _ => if nodes[i] != NONE {
+                    let old = boxes[i]
+                    boxes[i] = Flat { x0: old.x0 + 0.5, y0: old.y0, x1: old.x1 + 0.5, y1: old.y1 }
+                    t.enlarge(nodes[i], boxes[i])
+                }
+            }
+        }
+        if round % 3 == 0 { let _ = t.rebuild() }
+        assert t.check() == t.len()
+        if round % 4 == 1 {
+            let pairs: Vec<u64> = []
+            t.self_pairs(mut work, mut pairs)
+            t.cross_pairs(still, mut work, mut pairs)
+            t.settle(mut work)
+            pairs.sort()
+            let all: Vec<u64> = []
+            for i in 0..300u64 {
+                if nodes[i] == NONE { continue }
+                for j in 0..i {
+                    if nodes[j] != NONE && (is_fresh[i] || is_fresh[j]) && Bounds.overlaps(boxes[i], boxes[j]) { all.push(Pairs.key(i.to_u32(), j.to_u32())) }
+                }
+                for j in 0..40u64 { if is_fresh[i] && Bounds.overlaps(boxes[i], walls[j]) { all.push(Pairs.key(i.to_u32(), 1000 + j.to_u32())) } }
+            }
+            all.sort()
+            assert pairs.view_of() == all.view_of()
+            for i in 0..300u64 { is_fresh[i] = false }
+            // Sometimes a leaf is looked at again without a new box.
+            let i = d.below(300)
+            if nodes[i] != NONE {
+                t.refresh(nodes[i])
+                is_fresh[i] = true
+            }
+        }
+        let q = some_box(mut d)
+        let found: Vec<u32> = []
+        t.query(q, mut found)
+        found.sort()
+        let expected = [i.to_u32() for i in 0..300u64 if nodes[i] != NONE && Bounds.overlaps(boxes[i], q)]
+        assert found.view_of() == expected.view_of()
+    }
+}
+
+test "rotations keep a tree of sorted boxes flat and small" {
+    let t: Tree<Flat> = Tree.new()
+    for i in 0..1000u32 {
+        let x = i.to_f32()
+        let _ = t.insert(Flat { x0: x, y0: 0.0, x1: x + 0.9, y1: 1.0 }, i)
+    }
+    assert t.height() <= 14 && t.area_ratio() < 12.0
+}
+
+test "a rebuilt tree is not worse than one made by insertion" {
+    let d = Dice { state: 5 }
+    let t: Tree<Flat> = Tree.new()
+    let nodes: Vec<u32> = []
+    for i in 0..2000u32 { nodes.push(t.insert(some_box(mut d), i)) }
+    let before = t.area_ratio()
+    // 101.6 with the rotations, more without them.
+    assert before < 104.0
+    for i in nodes { t.enlarge(i, some_box(mut d)) }
+    let _ = t.rebuild()
+    assert t.check() == 2000
+    assert t.area_ratio() < before * 1.3
+    assert t.height() < 24
+}
+
+test "contacts and joints keep lists, colours and islands straight" (seed: u64) {
+    let d = Dice { state: seed + 1000 }
+    let n = Net.new()
+    let count: u32 = 40
+    for i in 0..count {
+        let k: Kind = if i % 9 == 0 { .Static } else if i % 9 == 1 { .Kinematic } else { .Dynamic }
+        n.add_body(i, k, d.below(4) != 0)
+    }
+    let contacts = Slots.new()
+    let joints = Slots.new()
+    for _ in 0..600u64 {
+        let a = d.below(count.to_u64()).to_u32()
+        let b = d.below(count.to_u64()).to_u32()
+        match d.below(8) {
+            0 | 1 | 2 => if a != b && (n.nodes[a].kind is .Dynamic || n.nodes[b].kind is .Dynamic) {
+                let e = contacts.take()
+                n.add_contact(e, a, b)
+                if d.below(2) == 0 { n.begin_touch(e) }
+            }
+            3 => if contacts.len() > 0 {
+                let e = d.below(contacts.len()).to_u32()
+                if contacts.is_used(e) {
+                    n.remove_contact(e)
+                    contacts.give(e)
+                }
+            }
+            4 => if contacts.len() > 0 {
+                let e = d.below(contacts.len()).to_u32()
+                if contacts.is_used(e) {
+                    if n.contacts[e].binds { n.end_touch(e) } else { n.begin_touch(e) }
+                }
+            }
+            5 => {
+                if a != b && (n.nodes[a].kind is .Dynamic || n.nodes[b].kind is .Dynamic) && joints.live() < 10 {
+                    n.add_joint(joints.take(), a, b)
+                } else if joints.len() > 0 {
+                    let e = d.below(joints.len()).to_u32()
+                    if joints.is_used(e) {
+                        n.remove_joint(e)
+                        joints.give(e)
+                    }
+                }
+            }
+            6 => { let _ = n.wake(a) }
+            _ => if n.nodes[a].island != NONE && n.is_awake(a) {
+                n.split_island(n.nodes[a].island)
+                n.sleep_island(n.nodes[a].island)
+            }
+        }
+        n.check()
+    }
+}
+
+test "a soft constraint tends to a rigid one as it gets stiffer" {
+    let s = Soft.new(1.0e6, 1.0, 0.01)
+    assert (s.mass - 1.0).abs() < 1.0e-3 && s.impulse < 1.0e-3
+    let none = Soft.new(0.0, 1.0, 0.01)
+    assert none.bias == 0.0 && none.mass == 0.0
+}
+
+test "sine, cosine and arctangent are close to the f64 ones" {
+    for i in 0..20_000u64 {
+        let a = (i.to_f32() - 10_000.0) * 0.0031
+        let (c, s) = cos_sin(a)
+        assert (c.to_f64() - a.to_f64().cos()).abs() < 4.0e-7
+        assert (s.to_f64() - a.to_f64().sin()).abs() < 4.0e-7
+        let back = unwind(atan2(s, c) - a.to_f64().sin().atan2(a.to_f64().cos()).to_f32())
+        assert back.abs() < 8.0e-7
+    }
+    assert atan2(0.0, 0.0) == 0.0
+    assert atan2(0.0, -1.0) > 3.14159
+}

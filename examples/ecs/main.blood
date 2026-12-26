@@ -1,0 +1,41 @@
+/// The body of an entity is a component, and the entity is the tag of its body: either finds the
+/// other. After a step only the poses of awake bodies are copied, so that rest costs nothing.
+namespace with_ecs
+
+@derive(ecs.World)
+struct Game {
+    entities: ecs.Entities = ecs.Entities.new(),
+    body: ecs.Column<physics.BodyId> = ecs.Column.new(),
+    pose: ecs.Column<physics2.Pose> = ecs.Column.new(),
+}
+
+fn spawn_ball(mut g: Game, mut w: physics2.World, x: f32, y: f32) -> ecs.Entity fails { physics.Refused } {
+    let e = g.entities.spawn()
+    let pose = physics2.Pose { p: math.Vec2 { x: x, y: y } }
+    let b = w.add_body(physics2.BodyDef { pose: pose, tag: e.to_bits() })?
+    let _ = w.add_shape(b, physics2.circle(0.5), physics2.ShapeDef {})?
+    let _ = g.body.insert(e, b)
+    let _ = g.pose.insert(e, pose)
+    e
+}
+
+fn step(mut g: Game, mut w: physics2.World) {
+    let _ = w.step(1.0 / 60.0)
+    for i in 0..w.awake_len() {
+        if w.body(w.awake_body(i)) is .Some(b) { let _ = g.pose.insert(ecs.Entity.from_bits(b.tag), b.pose) }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { physics.Refused, std.sys.IoError } {
+    let g = Game {}
+    let w = physics2.World.new(physics2.WorldDef {})
+    let ground = w.add_body(physics2.BodyDef { kind: .Static, tag: ecs.NONE.to_bits() })?
+    let _ = w.add_shape(ground, physics2.segment(math.Vec2 { x: -20.0, y: 0.0 }, math.Vec2 { x: 20.0, y: 0.0 }), physics2.ShapeDef {})?
+    for i in 0..5u64 { let _ = spawn_ball(mut g, mut w, 2.0 * i.to_f32(), 1.0 + i.to_f32())? }
+    for _ in 0..240u64 { step(mut g, mut w) }
+    let q = ecs.Query.new()
+    while q.next2(g.pose, g.body) {
+        let p = g.pose.at(q.a).p
+        std.sys.Stdio.write_out("${q.entity} at ${p.x} ${p.y}\n")?
+    }
+}

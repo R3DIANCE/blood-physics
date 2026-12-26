@@ -1,0 +1,870 @@
+/// `World`: bodies, shapes and joints, and how to add, change and remove them.
+namespace physics2
+
+/// How a world behaves. The defaults suit metres, kilograms and seconds.
+@derive(Copy)
+pub struct WorldDef {
+    pub gravity: math.Vec2 = math.Vec2 { x: 0.0, y: -10.0 }
+    /// How many times a step is divided. More makes joints and stacks stiffer.
+    pub substeps: u32 = 4
+    /// Slower collisions than this do not bounce.
+    pub bounce_speed: f32 = 1.0
+    /// Slower collisions than this make no hit event.
+    pub hit_speed: f32 = 1.0
+    /// How fast overlapping bodies are pushed apart at most.
+    pub push_speed: f32 = 3.0
+    pub contact_hertz: f32 = 30.0
+    pub contact_damping: f32 = 10.0
+    pub max_speed: f32 = 400.0
+    /// Lets bodies at rest sleep.
+    pub can_sleep: bool = true
+    /// Stops fast bodies from passing through static shapes, and bullets through everything.
+    pub continuous: bool = true
+}
+
+/// A body to be. Give the kind, where it is and what else differs from the defaults.
+@derive(Copy)
+pub struct BodyDef {
+    pub kind: physics.Kind = .Dynamic
+    pub pose: Pose = Pose {}
+    pub velocity: math.Vec2 = math.Vec2.ZERO
+    /// Radians per second, counterclockwise.
+    pub spin: f32 = 0.0
+    pub linear_damping: f32 = 0.0
+    pub angular_damping: f32 = 0.0
+    pub gravity_scale: f32 = 1.0
+    /// Slower than this for half a second and the body may sleep.
+    pub sleep_speed: f32 = 0.05
+    pub can_sleep: bool = true
+    pub is_awake: bool = true
+    pub fixed_rotation: bool = false
+    /// Also stops at moving bodies when it is fast. For the few bodies that need it.
+    pub is_bullet: bool = false
+    /// Yours to use, for example the entity this body belongs to.
+    pub tag: u64 = 0
+}
+
+/// The material and behaviour of a shape.
+@derive(Copy)
+pub struct ShapeDef {
+    pub surface: physics.Surface = physics.Surface {}
+    /// Kilograms per square metre. 0 for a shape without mass.
+    pub density: f32 = 1.0
+    pub filter: physics.Filter = physics.Filter {}
+    /// Moves what lies on it sideways, in metres per second, like a conveyor belt.
+    pub belt_speed: f32 = 0.0
+    /// Notices shapes without touching them; see [[Events]].
+    pub is_sensor: bool = false
+    /// Whether beginning and ending contacts of this shape are reported.
+    pub touch_events: bool = true
+    /// Whether hard impacts on this shape are reported.
+    pub hit_events: bool = false
+    /// Whether sensors notice this shape.
+    pub sensed: bool = true
+    pub tag: u64 = 0
+}
+
+/// Two shapes, for events that need no more.
+@derive(Copy, Eq)
+pub struct ShapePair {
+    pub a: physics.ShapeId = physics.ShapeId.NONE
+    pub b: physics.ShapeId = physics.ShapeId.NONE
+}
+
+@derive(Copy, Eq)
+pub struct Hit {
+    pub a: physics.ShapeId
+    pub b: physics.ShapeId
+    pub point: math.Vec2
+    /// From `a` to `b`.
+    pub normal: math.Vec2
+    /// How fast the shapes came together, in metres per second.
+    pub speed: f32
+}
+
+/// What happened in the last [[World.step]]. A body destroyed between steps ends its contacts
+/// in the next one; the handles in such an event may be stale.
+pub struct Events {
+    pub begins: Vec<ShapePair>
+    pub ends: Vec<ShapePair>
+    pub hits: Vec<Hit>
+    /// `a` is the sensor.
+    pub sensor_begins: Vec<ShapePair>
+    pub sensor_ends: Vec<ShapePair>
+    pub fell_asleep: Vec<physics.BodyId>
+}
+
+const FIXED_ROTATION: u32 = 1
+const BULLET: u32 = 2
+const NO_SLEEP: u32 = 4
+const OWN_MASS: u32 = 8
+
+/// The part of a body that every step reads.
+@derive(Copy)
+struct Body {
+    pose: Pose = Pose {}
+    /// The centre of mass, now and where the last sweep ended.
+    center: math.Vec2 = math.Vec2.ZERO
+    c0: math.Vec2 = math.Vec2.ZERO
+    q0: Rot = Rot {}
+    local: math.Vec2 = math.Vec2.ZERO
+    v: math.Vec2 = math.Vec2.ZERO
+    w: f32 = 0.0
+    inv: Inverse = Inverse {}
+    force: math.Vec2 = math.Vec2.ZERO
+    torque: f32 = 0.0
+    linear_damping: f32 = 0.0
+    angular_damping: f32 = 0.0
+    gravity_scale: f32 = 1.0
+    /// How far the surface is from the centre at least and at most.
+    least: f32 = 0.0
+    most: f32 = 0.0
+    sleep_time: f32 = 0.0
+    sleep_speed: f32 = 0.05
+    flags: u32 = 0
+}
+
+/// One over mass and moment of inertia; 0 for what cannot be moved.
+@derive(Copy)
+struct Inverse {
+    mass: f32 = 0.0
+    inertia: f32 = 0.0
+}
+
+/// The rest of a body.
+@derive(Copy)
+struct BodyRow {
+    tag: u64 = 0
+    first: u32 = 0xFFFF_FFFF
+    mass: f32 = 0.0
+    inertia: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+enum Form { Circle, Capsule, Segment, Polygon, Link }
+
+@derive(Copy)
+struct Link {
+    before: math.Vec2 = math.Vec2.ZERO
+    a: math.Vec2 = math.Vec2.ZERO
+    b: math.Vec2 = math.Vec2.ZERO
+    after: math.Vec2 = math.Vec2.ZERO
+}
+
+const SENSOR: u32 = 1
+const TOUCH_EVENTS: u32 = 2
+const HIT_EVENTS: u32 = 4
+const SENSED: u32 = 8
+
+@derive(Copy)
+struct ShapeRow {
+    filter: physics.Filter = physics.Filter {}
+    surface: physics.Surface = physics.Surface {}
+    tag: u64 = 0
+    belt: f32 = 0.0
+    density: f32 = 0.0
+    margin: f32 = 0.0
+    body: u32 = 0
+    /// The next shape of the body.
+    next: u32 = 0xFFFF_FFFF
+    /// The leaf in the tree of the body's kind.
+    leaf: u32 = 0xFFFF_FFFF
+    /// The place in the pool of its form.
+    at: u32 = 0
+    /// The place among the sensors.
+    sensor: u32 = 0xFFFF_FFFF
+    flags: u32 = 0
+    form: Form = .Circle
+}
+
+@derive(Copy)
+struct ContactPoint {
+    /// From the centres of mass, in world directions.
+    ra: math.Vec2 = math.Vec2.ZERO
+    rb: math.Vec2 = math.Vec2.ZERO
+    gap: f32 = 0.0
+    /// The gap when the point was worked out.
+    gap0: f32 = 0.0
+    normal: f32 = 0.0
+    tangent: f32 = 0.0
+    id: u32 = 0
+}
+
+/// The poses can be compared with to see whether the points still hold.
+const HAS_CACHE: u32 = 0x100
+
+@derive(Copy)
+struct Contact {
+    shape_a: u32 = 0
+    shape_b: u32 = 0
+    n: u32 = 0
+    /// Event flags of both shapes and `HAS_CACHE`.
+    flags: u32 = 0
+    normal: math.Vec2 = math.Vec2.ZERO
+    p: [ContactPoint; 2] = [ContactPoint {}; 2]
+    friction: f32 = 0.0
+    restitution: f32 = 0.0
+    rolling: f32 = 0.0
+    belt: f32 = 0.0
+    rolling_impulse: f32 = 0.0
+    qa: Rot = Rot {}
+    qb: Rot = Rot {}
+    /// Where B was from A.
+    apart: math.Vec2 = math.Vec2.ZERO
+}
+
+struct Sensor {
+    shape: u32
+    /// What it overlapped after the last step, by slot number.
+    inside: Vec<physics.ShapeId>
+}
+
+/// A 2D physics world. It uses no clock and no threads: call [[World.step]] with a fixed time.
+pub struct World {
+    pub def: WorldDef
+    pub events: Events
+    priv net: physics.Net
+    priv body_slots: physics.Slots
+    priv bodies: Vec<Body>
+    priv body_rows: Vec<BodyRow>
+    priv shape_slots: physics.Slots
+    priv shapes: Vec<ShapeRow>
+    /// The box of each shape in its tree, a little larger than the shape.
+    priv boxes: Vec<Aabb>
+    priv rounds: physics.Pool<Round>
+    priv polygons: physics.Pool<Polygon>
+    priv links: physics.Pool<Link>
+    /// Static, kinematic and dynamic shapes.
+    priv trees: [physics.Tree<Aabb>; 3]
+    priv duos: Vec<physics.Duo>
+    priv keys: Vec<u64>
+    priv spare_keys: Vec<u64>
+    priv contact_slots: physics.Slots
+    priv contacts: Vec<Contact>
+    priv pairs: physics.Pairs
+    priv joint_slots: physics.Slots
+    priv joints: Vec<Joint>
+    priv joint_steps: Vec<JointStep>
+    priv sensors: Vec<Sensor>
+    priv late_ends: Vec<ShapePair>
+    priv late_sensor_ends: Vec<ShapePair>
+    priv states: Vec<Slot>
+    priv drives: Vec<Drive>
+    /// The island to split this step.
+    priv split: u32
+    priv blocks: Vec<Block>
+    priv found: Vec<u32>
+    priv gone: Vec<u32>
+    priv changed: Vec<u32>
+    priv fast: Vec<u32>
+    priv seen: Vec<physics.ShapeId>
+    priv count: u32
+    priv recycled: u64
+}
+
+pub fn World.new(def: WorldDef) -> World {
+    World {
+        def: def
+        events: Events { begins: [], ends: [], hits: [], sensor_begins: [], sensor_ends: [], fell_asleep: [] }
+        net: physics.Net.new(), body_slots: physics.Slots.new(), bodies: [], body_rows: [], shape_slots: physics.Slots.new(),
+        shapes: [], boxes: [], rounds: physics.Pool.new(), polygons: physics.Pool.new(), links: physics.Pool.new(),
+        trees: [physics.Tree.new(), physics.Tree.new(), physics.Tree.new()], duos: [], keys: [], spare_keys: [], contact_slots: physics.Slots.new(),
+        contacts: [], pairs: physics.Pairs.new(), joint_slots: physics.Slots.new(), joints: [], joint_steps: [], sensors: [],
+        late_ends: [], late_sensor_ends: [], states: [], drives: [], split: physics.NONE, blocks: [], found: [], gone: [], changed: [], fast: [], seen: [],
+        count: 0, recycled: 0,
+    }
+}
+
+@inline
+fn tree_of(k: physics.Kind) -> u64 {
+    match k {
+        .Static => 0
+        .Kinematic => 1
+        .Dynamic => 2
+    }
+}
+
+fn is_pose(p: Pose) -> bool {
+    is_sane(p.p) && physics.is_within(p.q.c * p.q.c + p.q.s * p.q.s - 1.0, 0.01)
+}
+
+pub fn World.add_body(mut w: World, def: BodyDef) -> physics.BodyId fails { physics.Refused } {
+    if !is_pose(def.pose) || !is_sane(def.velocity) || !physics.is_within(def.spin, physics.HUGE) { fail .BadNumber }
+    if !is_damping(def.linear_damping) || !is_damping(def.angular_damping) { fail .BadNumber }
+    if !physics.is_within(def.gravity_scale, physics.HUGE) || !is_damping(def.sleep_speed) { fail .BadNumber }
+    if w.body_slots.live() >= physics.MAX_SLOTS { fail .Full }
+    let i = w.body_slots.take()
+    if i == w.bodies.len() {
+        w.bodies.push(Body {})
+        w.body_rows.push(BodyRow {})
+    }
+    let is_static = def.kind is .Static
+    let flags = (if def.fixed_rotation { FIXED_ROTATION } else { 0 }) | (if def.is_bullet { BULLET } else { 0 })
+    let q = def.pose.q.unit()
+    w.bodies[i] = Body {
+        pose: Pose { p: def.pose.p, q: q }, center: def.pose.p, c0: def.pose.p, q0: q,
+        v: if is_static { math.Vec2.ZERO } else { def.velocity }, w: if is_static { 0.0 } else { def.spin },
+        linear_damping: def.linear_damping, angular_damping: def.angular_damping, gravity_scale: def.gravity_scale,
+        sleep_speed: def.sleep_speed, flags: flags | (if def.can_sleep { 0 } else { NO_SLEEP }),
+    }
+    w.body_rows[i] = BodyRow { tag: def.tag }
+    w.net.add_body(i, def.kind, def.is_awake)
+    physics.BodyId.of(w.body_slots, i)
+}
+
+@inline
+fn is_damping(x: f32) -> bool { x >= 0.0 && x <= physics.HUGE }
+
+/// Removes a body with its shapes, contacts and joints, and wakes what it touched. False when the
+/// handle is stale.
+pub fn World.remove_body(mut w: World, id: physics.BodyId) -> bool {
+    if !id.is_live(w.body_slots) { return false }
+    let i = id.index()
+    while w.net.nodes[i].joints != 0 { w.drop_joint((w.net.nodes[i].joints - 1) >> 1) }
+    while w.body_rows[i].first != physics.NONE { w.drop_shape(w.body_rows[i].first) }
+    w.net.remove_body(i)
+    w.body_slots.give(i)
+    true
+}
+
+/// Adds a shape to a body and its mass to the body's mass.
+pub fn World.add_shape(mut w: World, body: physics.BodyId, shape: Shape, def: ShapeDef) -> physics.ShapeId fails { physics.Refused } {
+    if !body.is_live(w.body_slots) { fail .Stale }
+    shape.check()?
+    let s = def.surface
+    if !is_damping(s.friction) || !is_damping(s.restitution) || !is_damping(s.rolling_resistance) { fail .BadNumber }
+    if !is_damping(def.density) || !physics.is_within(def.belt_speed, physics.HUGE) { fail .BadNumber }
+    if w.shape_slots.live() >= physics.MAX_SLOTS { fail .Full }
+    let b = body.index()
+    let i = w.shape_slots.take()
+    if i == w.shapes.len() {
+        w.shapes.push(ShapeRow {})
+        w.boxes.push(Aabb {})
+    }
+    let form = shape.form()
+    let at = match shape {
+        .Circle { center, radius } => w.rounds.put(Round { a: center, b: center, radius: radius })
+        .Capsule { a, b, radius } => w.rounds.put(Round { a: a, b: b, radius: radius })
+        .Segment { a, b } => w.rounds.put(Round { a: a, b: b, radius: 0.0 })
+        .Polygon(p) => w.polygons.put(p)
+        .Link { before, a, b, after } => w.links.put(Link { before: before, a: a, b: b, after: after })
+    }
+    let flags = (if def.is_sensor { SENSOR } else { 0 }) | (if def.touch_events { TOUCH_EVENTS } else { 0 }) |
+        (if def.hit_events { HIT_EVENTS } else { 0 }) | (if def.sensed { SENSED } else { 0 })
+    let kind = w.net.nodes[b].kind
+    let e = shape.extent(shape.middle())
+    let margin = if kind is .Static { 0.0 } else { physics.least(physics.MAX_MARGIN, physics.MARGIN_FRACTION * e.most) }
+    w.shapes[i] = ShapeRow {
+        filter: def.filter, surface: s, tag: def.tag, belt: def.belt_speed, density: def.density, margin: margin,
+        body: b, next: w.body_rows[b].first, at: at, flags: flags, form: form,
+    }
+    w.body_rows[b].first = i
+    w.boxes[i] = shape.bounds(w.bodies[b].pose).grow(physics.SPECULATIVE + margin)
+    w.shapes[i].leaf = w.trees[tree_of(kind)].insert(w.boxes[i], i)
+    let id = physics.ShapeId.of(w.shape_slots, i)
+    if def.is_sensor {
+        w.shapes[i].sensor = w.sensors.len().to_u32()
+        w.sensors.push(Sensor { shape: i, inside: [] })
+    }
+    w.update_mass(b)
+    id
+}
+
+/// Adds a chain of one-sided links through `points`, at least 4 of them. Bodies collide with the
+/// right side of each link, seen along the chain, so ground goes from right to left. An open
+/// chain uses its first and last point only to know how it goes on; a loop uses all.
+/// Returns the first link; the others follow in the order of slots handed out.
+pub fn World.add_chain(mut w: World, body: physics.BodyId, points: [math.Vec2], is_loop: bool, def: ShapeDef) -> Vec<physics.ShapeId> fails { physics.Refused } {
+    let n = points.len()
+    if n < 4 { fail .BadShape }
+    if !body.is_live(w.body_slots) { fail .Stale }
+    let count = if is_loop { n } else { n - 3 }
+    // Refuse the whole chain before a part of it exists.
+    for i in 0..count { chain_link(points, i, is_loop).check()? }
+    if w.shape_slots.live() + count > physics.MAX_SLOTS { fail .Full }
+    let ids: Vec<physics.ShapeId> = []
+    for i in 0..count { ids.push(w.add_shape(body, chain_link(points, i, is_loop), def)?) }
+    ids
+}
+
+fn chain_link(points: [math.Vec2], i: u64, is_loop: bool) -> Shape {
+    let n = points.len()
+    let first = if is_loop { i + n - 1 } else { i }
+    .Link { before: points[first % n], a: points[(first + 1) % n], b: points[(first + 2) % n], after: points[(first + 3) % n] }
+}
+
+/// Removes a shape. The body keeps its place and loses the shape's mass. False when stale.
+pub fn World.remove_shape(mut w: World, id: physics.ShapeId) -> bool {
+    if !id.is_live(w.shape_slots) { return false }
+    let b = w.shapes[id.index()].body
+    w.drop_shape(id.index())
+    w.update_mass(b)
+    true
+}
+
+fn World.drop_shape(mut w: World, i: u32) {
+    let row = w.shapes[i]
+    let at = w.net.nodes[row.body].contacts
+    while at != 0 {
+        let e = (at - 1) >> 1
+        at = w.net.contacts[e].next[(at - 1) & 1]
+        if w.contacts[e].shape_a == i || w.contacts[e].shape_b == i { w.drop_contact(e, true) }
+    }
+    if row.sensor != physics.NONE {
+        let id = physics.ShapeId.of(w.shape_slots, i)
+        let k = row.sensor.to_u64()
+        for s in w.sensors[k].inside { w.late_sensor_ends.push(ShapePair { a: id, b: s }) }
+        let last = w.sensors.len() - 1
+        if k != last {
+            w.shapes[w.sensors[last].shape].sensor = row.sensor
+            w.sensors.swap(k, last)
+        }
+        w.sensors.truncate(last)
+    }
+    w.trees[tree_of(w.net.nodes[row.body].kind)].remove(row.leaf)
+    match row.form {
+        .Polygon => w.polygons.give(row.at)
+        .Link => w.links.give(row.at)
+        _ => w.rounds.give(row.at)
+    }
+    if w.body_rows[row.body].first == i {
+        w.body_rows[row.body].first = row.next
+    } else {
+        let k = w.body_rows[row.body].first
+        while w.shapes[k].next != i { k = w.shapes[k].next }
+        w.shapes[k].next = row.next
+    }
+    w.shapes[i].flags = 0
+    w.shapes[i].body = physics.NONE
+    w.shape_slots.give(i)
+}
+
+/// Removes a contact. Bodies that lose their hold wake up.
+fn World.drop_contact(mut w: World, e: u32, is_late: bool) {
+    let c = w.contacts[e]
+    let a = w.net.contacts[e].a
+    let b = w.net.contacts[e].b
+    let did_touch = w.net.contacts[e].binds
+    if did_touch && (c.flags & TOUCH_EVENTS) != 0 {
+        let pair = w.shape_pair(c)
+        if is_late { w.late_ends.push(pair) } else { w.events.ends.push(pair) }
+    }
+    w.net.remove_contact(e)
+    w.pairs.remove(physics.Pairs.key(c.shape_a, c.shape_b))
+    w.contact_slots.give(e)
+    if did_touch {
+        w.wake_slot(a)
+        w.wake_slot(b)
+    }
+}
+
+@inline
+fn World.shape_pair(w: World, c: Contact) -> ShapePair {
+    ShapePair { a: physics.ShapeId.of(w.shape_slots, c.shape_a), b: physics.ShapeId.of(w.shape_slots, c.shape_b) }
+}
+
+@inline
+fn World.mark_moved(mut w: World, i: u32) { w.trees[tree_of(w.net.nodes[w.shapes[i].body].kind)].refresh(w.shapes[i].leaf) }
+
+/// Wakes a body and its island, and gives them the full time before they may sleep again.
+fn World.wake_slot(mut w: World, i: u32) {
+    let island = w.net.nodes[i].island
+    if island == physics.NONE { return }
+    if w.net.wake(i) {
+        let k = w.net.islands[island].head
+        while k != physics.NONE {
+            w.bodies[k].sleep_time = 0.0
+            k = w.net.next_of(k)
+        }
+    } else {
+        w.bodies[i].sleep_time = 0.0
+    }
+}
+
+fn World.shape_at(w: World, i: u32) -> Shape {
+    let row = w.shapes[i]
+    match row.form {
+        .Circle => {
+            let r = w.rounds.items[row.at]
+            .Circle { center: r.a, radius: r.radius }
+        }
+        .Capsule => {
+            let r = w.rounds.items[row.at]
+            .Capsule { a: r.a, b: r.b, radius: r.radius }
+        }
+        .Segment => {
+            let r = w.rounds.items[row.at]
+            .Segment { a: r.a, b: r.b }
+        }
+        .Polygon => .Polygon(w.polygons.items[row.at])
+        .Link => {
+            let k = w.links.items[row.at]
+            .Link { before: k.before, a: k.a, b: k.b, after: k.after }
+        }
+    }
+}
+
+fn Shape.form(s: Shape) -> Form {
+    match s {
+        .Circle { .. } => .Circle
+        .Capsule { .. } => .Capsule
+        .Segment { .. } => .Segment
+        .Polygon(_) => .Polygon
+        .Link { .. } => .Link
+    }
+}
+
+fn Shape.middle(s: Shape) -> math.Vec2 {
+    match s {
+        .Circle { center, .. } => center
+        .Capsule { a, b, .. } | .Segment { a, b } | .Link { a, b, .. } => mix(a, b, 0.5)
+        .Polygon(p) => p.center
+    }
+}
+
+/// Works out mass, centre and reach of a body from its shapes, unless its mass was set.
+fn World.update_mass(mut w: World, b: u32) {
+    let kind = w.net.nodes[b].kind
+    let body = w.bodies[b]
+    let row = w.body_rows[b]
+    if (body.flags & OWN_MASS) == 0 {
+        let mass: f32 = 0.0
+        let sum = math.Vec2.ZERO
+        let about: f32 = 0.0
+        let i = row.first
+        while i != physics.NONE && kind is .Dynamic {
+            let s = w.shapes[i]
+            if s.density > 0.0 && (s.flags & SENSOR) == 0 {
+                let m = w.shape_at(i).mass(s.density)
+                mass += m.mass
+                sum = along(sum, m.mass, m.center)
+                about += m.inertia + m.mass * m.center.dot(m.center)
+            }
+            i = s.next
+        }
+        body.local = if mass > 0.0 { sum.scale(1.0 / mass) } else { math.Vec2.ZERO }
+        row.mass = mass
+        row.inertia = physics.most(about - mass * body.local.dot(body.local), 0.0)
+    }
+    let can_turn = (body.flags & FIXED_ROTATION) == 0 && row.inertia > 0.0
+    body.inv = if kind is .Dynamic {
+        Inverse { mass: if row.mass > 0.0 { 1.0 / row.mass } else { 0.0 }, inertia: if can_turn { 1.0 / row.inertia } else { 0.0 } }
+    } else {
+        Inverse {}
+    }
+    let old = body.center
+    body.center = body.pose.apply(body.local)
+    // The speed of the material stays; the centre is somewhere else on it.
+    body.v = body.v.add(spin(body.w, body.center.sub(old)))
+    body.c0 = body.center
+    body.q0 = body.pose.q
+    body.least = physics.HUGE
+    body.most = 0.0
+    let i = row.first
+    while i != physics.NONE {
+        let e = w.shape_at(i).extent(body.local)
+        body.least = physics.least(body.least, e.least)
+        body.most = physics.most(body.most, e.most)
+        i = w.shapes[i].next
+    }
+    w.bodies[b] = body
+    w.body_rows[b] = row
+}
+
+/// What a body is and does at the moment.
+@derive(Copy)
+pub struct BodyView {
+    pub kind: physics.Kind
+    /// Where the body's origin is and which way it is turned.
+    pub pose: Pose
+    /// The centre of mass, in world coordinates. `velocity` is its velocity.
+    pub center: math.Vec2
+    pub velocity: math.Vec2
+    pub spin: f32
+    pub mass: f32
+    /// About the centre of mass.
+    pub inertia: f32
+    pub is_awake: bool
+    pub tag: u64
+}
+
+/// `.None` when the handle is stale.
+pub fn World.body(w: World, id: physics.BodyId) -> Option<BodyView> {
+    if !id.is_live(w.body_slots) { return .None }
+    let i = id.index()
+    let b = w.bodies[i]
+    let row = w.body_rows[i]
+    .Some(BodyView {
+        kind: w.net.nodes[i].kind, pose: b.pose, center: b.center, velocity: b.v, spin: b.w, mass: row.mass, inertia: row.inertia,
+        is_awake: w.net.is_awake(i), tag: row.tag,
+    })
+}
+
+@inline
+pub fn World.has_body(w: World, id: physics.BodyId) -> bool { id.is_live(w.body_slots) }
+
+/// How many bodies may have moved in the last step, and with [[World.awake_body]] which.
+@inline
+pub fn World.awake_len(w: World) -> u64 { w.net.awake.len() }
+
+/// Awake body `i` of [[World.awake_len]]: the bodies whose picture needs an update.
+@inline
+pub fn World.awake_body(w: World, i: u64) -> physics.BodyId { physics.BodyId.of(w.body_slots, w.net.awake[i]) }
+
+/// What a shape is and belongs to.
+@derive(Copy)
+pub struct ShapeView {
+    pub shape: Shape
+    pub body: physics.BodyId
+    pub surface: physics.Surface
+    pub filter: physics.Filter
+    pub is_sensor: bool
+    pub tag: u64
+}
+
+pub fn World.shape(w: World, id: physics.ShapeId) -> Option<ShapeView> {
+    if !id.is_live(w.shape_slots) { return .None }
+    let s = w.shapes[id.index()]
+    .Some(ShapeView {
+        shape: w.shape_at(id.index()), body: physics.BodyId.of(w.body_slots, s.body), surface: s.surface, filter: s.filter,
+        is_sensor: (s.flags & SENSOR) != 0, tag: s.tag,
+    })
+}
+
+/// Appends the shapes of a body.
+pub fn World.shapes_of(w: World, id: physics.BodyId, mut out: Vec<physics.ShapeId>) {
+    if !id.is_live(w.body_slots) { return }
+    let i = w.body_rows[id.index()].first
+    while i != physics.NONE {
+        out.push(physics.ShapeId.of(w.shape_slots, i))
+        i = w.shapes[i].next
+    }
+}
+
+/// Changes friction, bounce and rolling resistance. False when stale or not a number of 0 or more.
+pub fn World.set_surface(mut w: World, id: physics.ShapeId, s: physics.Surface) -> bool {
+    if !id.is_live(w.shape_slots) { return false }
+    if !is_damping(s.friction) || !is_damping(s.restitution) || !is_damping(s.rolling_resistance) { return false }
+    w.shapes[id.index()].surface = s
+    w.forget_contacts(id.index(), false)
+    true
+}
+
+/// Changes the filter. Contacts are looked for again.
+pub fn World.set_filter(mut w: World, id: physics.ShapeId, filter: physics.Filter) -> bool {
+    if !id.is_live(w.shape_slots) { return false }
+    w.shapes[id.index()].filter = filter
+    w.forget_contacts(id.index(), true)
+    w.mark_moved(id.index())
+    true
+}
+
+/// Has the contacts of a shape worked out again, or removes them.
+fn World.forget_contacts(mut w: World, i: u32, remove: bool) {
+    let at = w.net.nodes[w.shapes[i].body].contacts
+    while at != 0 {
+        let e = (at - 1) >> 1
+        at = w.net.contacts[e].next[(at - 1) & 1]
+        if w.contacts[e].shape_a == i || w.contacts[e].shape_b == i {
+            if remove { w.drop_contact(e, true) } else { w.contacts[e].flags = w.contacts[e].flags & ~HAS_CACHE }
+        }
+    }
+}
+
+/// Moves a body somewhere else at once and wakes it. What is between is not hit. False when stale
+/// or not a pose.
+pub fn World.set_pose(mut w: World, id: physics.BodyId, pose: Pose) -> bool {
+    if !id.is_live(w.body_slots) || !is_pose(pose) { return false }
+    let i = id.index()
+    let q = pose.q.unit()
+    w.bodies[i].pose = Pose { p: pose.p, q: q }
+    w.bodies[i].center = w.bodies[i].pose.apply(w.bodies[i].local)
+    w.bodies[i].c0 = w.bodies[i].center
+    w.bodies[i].q0 = q
+    let s = w.body_rows[i].first
+    while s != physics.NONE {
+        w.boxes[s] = w.shape_at(s).bounds(w.bodies[i].pose).grow(physics.SPECULATIVE + w.shapes[s].margin)
+        w.trees[tree_of(w.net.nodes[i].kind)].reinsert(w.shapes[s].leaf, w.boxes[s])
+        s = w.shapes[s].next
+    }
+    w.wake_touching(i)
+    w.wake_slot(i)
+    true
+}
+
+/// Wakes the bodies that touch body `i`.
+fn World.wake_touching(mut w: World, i: u32) {
+    let at = w.net.nodes[i].contacts
+    while at != 0 {
+        let e = (at - 1) >> 1
+        let side = (at - 1) & 1
+        at = w.net.contacts[e].next[side]
+        if w.net.contacts[e].binds { w.wake_slot(if side == 0 { w.net.contacts[e].b } else { w.net.contacts[e].a }) }
+    }
+}
+
+/// Sets velocity and spin and wakes the body, unless both are zero. False when stale, static or
+/// not a number.
+pub fn World.set_velocity(mut w: World, id: physics.BodyId, velocity: math.Vec2, spin: f32) -> bool {
+    if !id.is_live(w.body_slots) || !is_sane(velocity) || !physics.is_within(spin, physics.HUGE) { return false }
+    let i = id.index()
+    if w.net.nodes[i].kind is .Static { return false }
+    if velocity != math.Vec2.ZERO || spin != 0.0 {
+        w.wake_slot(i)
+        if w.net.nodes[i].kind is .Kinematic { w.wake_touching(i) }
+    }
+    w.bodies[i].v = velocity
+    w.bodies[i].w = spin
+    true
+}
+
+/// Pushes at the centre of mass until the end of the next step, in newtons. Wakes the body.
+pub fn World.add_force(mut w: World, id: physics.BodyId, force: math.Vec2, torque: f32) -> bool {
+    if !w.can_push(id, force, torque) { return false }
+    let i = id.index()
+    w.bodies[i].force = w.bodies[i].force.add(force)
+    w.bodies[i].torque += torque
+    true
+}
+
+/// Pushes at a world point until the end of the next step.
+pub fn World.add_force_at(mut w: World, id: physics.BodyId, force: math.Vec2, point: math.Vec2) -> bool {
+    if !id.is_live(w.body_slots) || !is_sane(point) { return false }
+    w.add_force(id, force, cross(point.sub(w.bodies[id.index()].center), force))
+}
+
+/// Changes the velocity at once by `impulse` over the mass, in newton seconds.
+pub fn World.add_impulse(mut w: World, id: physics.BodyId, impulse: math.Vec2, turn: f32) -> bool {
+    if !w.can_push(id, impulse, turn) { return false }
+    let i = id.index()
+    w.bodies[i].v = along(w.bodies[i].v, w.bodies[i].inv.mass, impulse)
+    w.bodies[i].w += w.bodies[i].inv.inertia * turn
+    true
+}
+
+pub fn World.add_impulse_at(mut w: World, id: physics.BodyId, impulse: math.Vec2, point: math.Vec2) -> bool {
+    if !id.is_live(w.body_slots) || !is_sane(point) { return false }
+    w.add_impulse(id, impulse, cross(point.sub(w.bodies[id.index()].center), impulse))
+}
+
+fn World.can_push(mut w: World, id: physics.BodyId, push: math.Vec2, turn: f32) -> bool {
+    // Forces may be larger than coordinates, but must be numbers.
+    let limit: f32 = 1.0e15
+    if !id.is_live(w.body_slots) || !(w.net.nodes[id.index()].kind is .Dynamic) { return false }
+    if !physics.is_within(push.x, limit) || !physics.is_within(push.y, limit) || !physics.is_within(turn, limit) { return false }
+    w.wake_slot(id.index())
+    true
+}
+
+pub fn World.wake(mut w: World, id: physics.BodyId) -> bool {
+    if !id.is_live(w.body_slots) { return false }
+    w.wake_slot(id.index())
+    true
+}
+
+pub fn World.set_damping(mut w: World, id: physics.BodyId, linear: f32, angular: f32) -> bool {
+    if !id.is_live(w.body_slots) || !is_damping(linear) || !is_damping(angular) { return false }
+    w.bodies[id.index()].linear_damping = linear
+    w.bodies[id.index()].angular_damping = angular
+    true
+}
+
+pub fn World.set_gravity_scale(mut w: World, id: physics.BodyId, scale: f32) -> bool {
+    if !id.is_live(w.body_slots) || !physics.is_within(scale, physics.HUGE) { return false }
+    w.bodies[id.index()].gravity_scale = scale
+    w.wake_slot(id.index())
+    true
+}
+
+/// Gives a dynamic body this mass whatever its shapes are.
+pub fn World.set_mass(mut w: World, id: physics.BodyId, m: Mass) -> bool {
+    if !id.is_live(w.body_slots) || !(m.mass > 0.0) || !(m.mass < 1.0e15) || !(m.inertia >= 0.0) || !(m.inertia < 1.0e25) { return false }
+    if !is_sane(m.center) || !(w.net.nodes[id.index()].kind is .Dynamic) { return false }
+    let i = id.index()
+    w.bodies[i].flags = w.bodies[i].flags | OWN_MASS
+    w.bodies[i].local = m.center
+    w.body_rows[i].mass = m.mass
+    w.body_rows[i].inertia = m.inertia
+    w.update_mass(i)
+    w.wake_slot(i)
+    true
+}
+
+/// Makes a body static, kinematic or dynamic. Its contacts are looked for again.
+pub fn World.set_kind(mut w: World, id: physics.BodyId, kind: physics.Kind) -> bool {
+    if !id.is_live(w.body_slots) { return false }
+    let i = id.index()
+    if w.net.nodes[i].kind == kind { return true }
+    w.wake_touching(i)
+    while w.net.nodes[i].contacts != 0 { w.drop_contact((w.net.nodes[i].contacts - 1) >> 1, true) }
+    // Joints are taken off the net and put back, since islands depend on the kind.
+    let held: Vec<u32> = []
+    let at = w.net.nodes[i].joints
+    while at != 0 {
+        held.push((at - 1) >> 1)
+        at = w.net.joints[(at - 1) >> 1].next[(at - 1) & 1]
+    }
+    for j in held {
+        w.wake_slot(w.net.joints[j].a)
+        w.wake_slot(w.net.joints[j].b)
+        w.net.remove_joint(j)
+    }
+    let s = w.body_rows[i].first
+    while s != physics.NONE {
+        w.trees[tree_of(w.net.nodes[i].kind)].remove(w.shapes[s].leaf)
+        w.shapes[s].leaf = w.trees[tree_of(kind)].insert(w.boxes[s], s)
+        s = w.shapes[s].next
+    }
+    w.net.remove_body(i)
+    w.net.add_body(i, kind, true)
+    for j in held { w.net.add_joint(j, w.net.joints[j].a, w.net.joints[j].b) }
+    w.bodies[i].sleep_time = 0.0
+    if kind is .Static {
+        w.bodies[i].v = math.Vec2.ZERO
+        w.bodies[i].w = 0.0
+    }
+    w.update_mass(i)
+    true
+}
+
+/// What the world holds and what the last step did.
+pub fn World.counts(w: World) -> physics.Counts {
+    physics.Counts {
+        bodies: w.body_slots.live(), awake_bodies: w.net.awake.len(), shapes: w.shape_slots.live(), contacts: w.contact_slots.live(),
+        touching: w.net.touching, joints: w.joint_slots.live(), islands: w.net.island_count(),
+        overflow: w.net.colors[physics.OVERFLOW].len(), recycled: w.recycled, tree_height: w.trees[2].height(),
+    }
+}
+
+/// The memory all lists of the world hold, in bytes.
+pub fn World.bytes(w: World) -> u64 {
+    let sum = w.net.bytes() + w.pairs.bytes() + w.trees[0].bytes() + w.trees[1].bytes() + w.trees[2].bytes()
+    sum += (w.body_slots.gens.cap() + w.body_slots.free.cap() + w.shape_slots.gens.cap() + w.shape_slots.free.cap()) * 4
+    sum += (w.contact_slots.gens.cap() + w.contact_slots.free.cap() + w.joint_slots.gens.cap() + w.joint_slots.free.cap()) * 4
+    sum += w.bodies.cap() * std.mem.size_of<Body>() + w.body_rows.cap() * std.mem.size_of<BodyRow>()
+    sum += w.shapes.cap() * std.mem.size_of<ShapeRow>() + w.boxes.cap() * std.mem.size_of<Aabb>()
+    sum += w.rounds.bytes() + w.polygons.bytes() + w.links.bytes()
+    sum += w.contacts.cap() * std.mem.size_of<Contact>() + w.joints.cap() * std.mem.size_of<Joint>()
+    sum += w.joint_steps.cap() * std.mem.size_of<JointStep>() + w.states.cap() * std.mem.size_of<Slot>() + w.drives.cap() * std.mem.size_of<Drive>()
+    sum += w.blocks.cap() * std.mem.size_of<Block>()
+    sum += w.duos.cap() * 8 + (w.keys.cap() + w.spare_keys.cap()) * 8 + (w.found.cap() + w.gone.cap() + w.changed.cap() + w.fast.cap()) * 4 + w.seen.cap() * 8
+    sum += (w.events.begins.cap() + w.events.ends.cap() + w.late_ends.cap() + w.late_sensor_ends.cap()) * 16
+    sum += (w.events.sensor_begins.cap() + w.events.sensor_ends.cap()) * 16 + w.events.hits.cap() * std.mem.size_of<Hit>()
+    for s in w.sensors { sum += std.mem.size_of<Sensor>() + s.inside.cap() * 8 }
+    sum
+}
+
+/// A number made from the place, direction and speed of every body, bit by bit. Two worlds that
+/// were given the same calls have the same number after every step.
+pub fn World.fingerprint(w: World) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for i in 0..w.bodies.len() {
+        if !w.body_slots.is_used(i.to_u32()) { continue }
+        let b = w.bodies[i]
+        for x in [b.pose.p.x, b.pose.p.y, b.pose.q.c, b.pose.q.s, b.v.x, b.v.y, b.w, b.sleep_time] {
+            h = (h ^ x.to_bits().to_u64()).wrapping_mul(0x0000_0100_0000_01B3)
+            h = h ^ (h >> 29)
+        }
+    }
+    h
+}

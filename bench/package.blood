@@ -1,0 +1,12 @@
+/// Runs scene files made by `scenes.py`, for timing and for comparing with Box2D and Box3D.
+/// Not published.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "physics" }
+        Dep { name: "physics2" }
+        Dep { name: "physics3" }
+    ]
+}

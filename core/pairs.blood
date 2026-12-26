@@ -1,0 +1,134 @@
+/// `Pairs`: which two shapes already have a contact. An open-addressed table of 12 bytes a slot.
+namespace physics
+
+pub struct Pairs {
+    /// 0 where the slot is empty.
+    priv keys: Vec<u64>
+    priv values: Vec<u32>
+    priv count: u64
+}
+
+pub fn Pairs.new() -> Pairs { Pairs { keys: Vec.filled(16, 0), values: Vec.filled(16, 0), count: 0 } }
+
+/// The key of an unordered pair of slot numbers.
+@inline
+pub fn Pairs.key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    ((lo.to_u64() + 1) << 32) | hi.to_u64()
+}
+
+/// The two slot numbers of a key, the lower one first.
+@inline
+pub fn Pairs.slots(key: u64) -> (u32, u32) { (((key >> 32) - 1).to_u32(), (key & 0xFFFF_FFFF).to_u32()) }
+
+@inline
+priv fn home(key: u64, mask: u64) -> u64 {
+    let x = key.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    (x ^ (x >> 32)) & mask
+}
+
+@inline
+pub fn Pairs.len(p: Pairs) -> u64 { p.count }
+
+@inline
+pub fn Pairs.has(p: Pairs, key: u64) -> bool { p.find(key) != NONE }
+
+/// The value of `key`, or `NONE`.
+@inline
+pub fn Pairs.find(p: Pairs, key: u64) -> u32 {
+    let mask = p.keys.len() - 1
+    let i = home(key, mask)
+    while p.keys[i] != 0 {
+        if p.keys[i] == key { return p.values[i] }
+        i = (i + 1) & mask
+    }
+    NONE
+}
+
+pub fn Pairs.insert(mut p: Pairs, key: u64, value: u32) {
+    if p.count * 2 >= p.keys.len() { p.grow() }
+    let mask = p.keys.len() - 1
+    let i = home(key, mask)
+    while p.keys[i] != 0 && p.keys[i] != key { i = (i + 1) & mask }
+    if p.keys[i] == 0 { p.count += 1 }
+    p.keys[i] = key
+    p.values[i] = value
+}
+
+@cold
+priv fn Pairs.grow(mut p: Pairs) {
+    let n = p.keys.len()
+    let keys: Vec<u64> = Vec.filled(n * 2, 0)
+    let values: Vec<u32> = Vec.filled(n * 2, 0)
+    std.mem.swap(mut keys, mut p.keys)
+    std.mem.swap(mut values, mut p.values)
+    p.count = 0
+    for i in 0..n {
+        if keys[i] != 0 { p.insert(keys[i], values[i]) }
+    }
+}
+
+/// Removes `key` and closes the gap, so that no markers pile up.
+pub fn Pairs.remove(mut p: Pairs, key: u64) {
+    let mask = p.keys.len() - 1
+    let i = home(key, mask)
+    while p.keys[i] != key {
+        if p.keys[i] == 0 { return }
+        i = (i + 1) & mask
+    }
+    p.count -= 1
+    let j = i
+    loop {
+        j = (j + 1) & mask
+        if p.keys[j] == 0 { break }
+        let h = home(p.keys[j], mask)
+        // Leave the key where it is when its home lies cyclically in (i, j].
+        let stays = if i <= j { i < h && h <= j } else { i < h || h <= j }
+        if !stays {
+            p.keys[i] = p.keys[j]
+            p.values[i] = p.values[j]
+            i = j
+        }
+    }
+    p.keys[i] = 0
+}
+
+pub fn Pairs.bytes(p: Pairs) -> u64 { p.keys.cap() * 8 + p.values.cap() * 4 }
+
+/// Sorts keys by bytes, with `spare` as the second half of the work, so that it allocates nothing
+/// once `spare` is large enough. `Vec.sort` allocates above some thousand numbers.
+pub fn sort_keys(mut keys: Vec<u64>, mut spare: Vec<u64>) {
+    let n = keys.len()
+    if n <= 48 {
+        for k in 1..n {
+            let x = keys[k]
+            let i = k
+            while i > 0 && keys[i - 1] > x {
+                keys[i] = keys[i - 1]
+                i -= 1
+            }
+            keys[i] = x
+        }
+        return
+    }
+    let varies: u64 = 0
+    for x in keys { varies = varies | (x ^ keys[0]) }
+    while spare.len() < n { spare.push(0) }
+    let shift: u64 = 0
+    while shift < 64 {
+        if ((varies >> shift) & 0xFF) != 0 {
+            let at: [u32; 257] = [0; 257]
+            for x in keys { at[((x >> shift) & 0xFF) + 1] += 1 }
+            for b in 0..256u64 { at[b + 1] += at[b] }
+            for k in 0..n {
+                let x = keys[k]
+                let b = (x >> shift) & 0xFF
+                spare[at[b]] = x
+                at[b] += 1
+            }
+            for k in 0..n { keys[k] = spare[k] }
+        }
+        shift += 8
+    }
+}

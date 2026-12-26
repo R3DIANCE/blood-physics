@@ -1,0 +1,703 @@
+/// Contact points between two shapes.
+/// Ported from Box3D by Erin Catto (MIT), with corners and edge pairs tested eight at a time; see
+/// THIRD_PARTY.md.
+namespace physics3
+
+/// Up to four contact points in the frame of shape A. The normal points from A to B.
+@derive(Copy)
+struct Touch {
+    normal: math.Vec3 = math.Vec3.ZERO
+    point: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    /// Negative while the shapes overlap.
+    gap: [f32; 4] = [0.0; 4]
+    /// Which features made the point, to find it again in the next step.
+    id: [u32; 4] = [0; 4]
+    n: u32 = 0
+}
+
+/// A line with a radius: a sphere has `a == b`.
+@derive(Copy, Eq)
+struct Round {
+    a: math.Vec3 = math.Vec3.ZERO
+    b: math.Vec3 = math.Vec3.ZERO
+    radius: f32 = 0.0
+}
+
+/// The axis on which two hulls were found to be nearest, tried first in the next step.
+@derive(Copy)
+struct Axis {
+    kind: AxisKind = .None
+    a: u16 = 0
+    b: u16 = 0
+    gap: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+enum AxisKind { None, FaceA, FaceB, Edges }
+
+/// A corner of the polygon being cut to the outline of a face.
+@derive(Copy)
+struct Cut { p: math.Vec3, gap: f32, id: u32 }
+
+/// Room for cutting, kept by the world so that nothing is allocated while colliding.
+struct Cuts { now: Vec<Cut>, next: Vec<Cut> }
+
+const OF_A: u32 = 0x8000
+/// The features that made a point: an edge of A or B in each half.
+@inline
+fn both(first: u32, second: u32) -> u32 { (first << 16) | second }
+
+fn one_touch(normal: math.Vec3, point: math.Vec3, gap: f32, id: u32) -> Touch {
+    let t = Touch { normal: normal, n: 1 }
+    t.point[0] = point
+    t.gap[0] = gap
+    t.id[0] = id
+    t
+}
+
+/// A sphere or capsule `a` against a sphere at `pb` in the frame of `a`.
+fn touch_round_sphere(a: Round, pb: math.Vec3, rb: f32) -> Touch {
+    let pa = nearest_on(a.a, a.b, pb)
+    let d = pb.sub(pa)
+    let dist = norm(d)
+    let gap = dist - a.radius - rb
+    if gap > physics.SPECULATIVE { return Touch {} }
+    // One centre in the other: any way out is as good.
+    let n = if dist > 1.0e-6 { d.scale(1.0 / dist) } else { across_line(a.b.sub(a.a)) }
+    one_touch(n, mix(along(pa, a.radius, n), along(pb, -rb, n), 0.5), gap, 0)
+}
+
+/// A direction across a line; up for no line.
+@inline
+fn across_line(e: math.Vec3) -> math.Vec3 {
+    let u = unit(e)
+    if u == math.Vec3.ZERO { vec(0.0, 1.0, 0.0) } else { across(u) }
+}
+
+/// The nearest points of two line pieces.
+@derive(Copy)
+struct Near { a: math.Vec3, b: math.Vec3 }
+
+fn nearest_lines(p1: math.Vec3, q1: math.Vec3, p2: math.Vec3, q2: math.Vec3) -> Near {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let b = d1.dot(d2)
+    let c = d1.dot(r)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    if !(a > 1.0e-10) || !(e > 1.0e-10) {
+        let x = nearest_on(p1, q1, p2)
+        return Near { a: x, b: nearest_on(p2, q2, x) }
+    }
+    let den = a * e - b * b
+    let s = if den > 1.0e-7 * a * e { physics.within((b * f - c * e) / den, 0.0, 1.0) } else { 0.0 }
+    let t = (b * s + f) / e
+    if t < 0.0 {
+        t = 0.0
+        s = physics.within(-c / a, 0.0, 1.0)
+    } else if t > 1.0 {
+        t = 1.0
+        s = physics.within((b - c) / a, 0.0, 1.0)
+    }
+    Near { a: along(p1, s, d1), b: along(p2, t, d2) }
+}
+
+/// Two capsules, `b` already in the frame of `a`. Two points when they lie nearly side by side.
+fn touch_capsules(a: Round, b: Round) -> Touch {
+    let radius = a.radius + b.radius
+    let near = nearest_lines(a.a, a.b, b.a, b.b)
+    let d = near.b.sub(near.a)
+    let dist = norm(d)
+    if dist > radius + physics.SPECULATIVE { return Touch {} }
+    let ea = a.b.sub(a.a)
+    let eb = b.b.sub(b.a)
+    let ua = unit(ea)
+    let ub = unit(eb)
+    let turned = ua.cross(ub)
+    if dist < 1.0e-5 {
+        // The lines cross. The way out is across both.
+        let n = if turned.dot(turned) > 1.0e-8 { unit(turned) } else { across_line(ea) }
+        return one_touch(n, near.a, -radius, 0)
+    }
+    if turned.dot(turned) < 0.05 * 0.05 {
+        // Cut B where A ends.
+        let t0 = ua.dot(b.a.sub(a.a))
+        let t1 = ua.dot(b.b.sub(a.a))
+        let length = norm(ea)
+        let span = t1 - t0
+        if (t0 > 0.0 || t1 > 0.0) && (t0 < length || t1 < length) && span != 0.0 {
+            let p0 = along(b.a, physics.within((physics.within(t0, 0.0, length) - t0) / span, 0.0, 1.0), eb)
+            let p1 = along(b.a, physics.within((physics.within(t1, 0.0, length) - t0) / span, 0.0, 1.0), eb)
+            let c0 = nearest_on(a.a, a.b, p0)
+            let c1 = nearest_on(a.a, a.b, p1)
+            let d0 = norm(p0.sub(c0))
+            let d1 = norm(p1.sub(c1))
+            if d0 <= radius && d1 <= radius && d0 > 1.0e-5 && d1 > 1.0e-5 && p0.distance_sq(p1) > physics.SLOP * physics.SLOP {
+                let n0 = p0.sub(c0).scale(1.0 / d0)
+                let n1 = p1.sub(c1).scale(1.0 / d1)
+                let n = unit(n0.add(n1))
+                if n != math.Vec3.ZERO {
+                    let t = Touch { normal: n, n: 2 }
+                    t.point[0] = mix(along(c0, a.radius, n0), along(p0, -b.radius, n), 0.5)
+                    t.point[1] = mix(along(c1, a.radius, n1), along(p1, -b.radius, n), 0.5)
+                    t.gap[0] = d0 - radius
+                    t.gap[1] = d1 - radius
+                    t.id[0] = 1
+                    t.id[1] = 2
+                    return t
+                }
+            }
+        }
+    }
+    let n = d.scale(1.0 / dist)
+    one_touch(n, mix(along(near.a, a.radius, n), along(near.b, -b.radius, n), 0.5), dist - radius, 0)
+}
+
+/// The face whose plane `v` is furthest outside of.
+fn Hull.nearest_face(h: Hull, v: math.Vec3) -> (u64, f32) {
+    let best: u64 = 0
+    let gap = -std.f32.MAX
+    for i in 0..h.planes.len() {
+        let g = h.planes[i].gap(v)
+        if g > gap {
+            gap = g
+            best = i
+        }
+    }
+    (best, gap)
+}
+
+/// The face whose normal is nearest to `d`.
+fn Hull.facing(h: Hull, d: math.Vec3) -> u64 {
+    let best: u64 = 0
+    let value = -std.f32.MAX
+    for i in 0..h.planes.len() {
+        let s = h.planes[i].n.dot(d)
+        if s > value {
+            value = s
+            best = i
+        }
+    }
+    best
+}
+
+fn touch_hull_sphere(a: Hull, pb: math.Vec3, rb: f32) -> Touch {
+    // Most pairs are far apart or meet on a face; the planes alone settle both.
+    let (face, gap) = a.nearest_face(pb)
+    if gap > rb + physics.SPECULATIVE { return Touch {} }
+    if gap <= 1.0e-5 {
+        let n = a.planes[face].n
+        return one_touch(n, along(pb, -0.5 * (gap + rb), n), gap - rb, 0)
+    }
+    let g = distance<Hull, Few>(a, Few.point(pb), Pose {})
+    if g.distance > rb + physics.SPECULATIVE { return Touch {} }
+    if g.distance <= 0.0 {
+        let n = a.planes[face].n
+        return one_touch(n, along(pb, -0.5 * (gap + rb), n), gap - rb, 0)
+    }
+    one_touch(g.normal, mix(g.a, along(pb, -rb, g.normal), 0.5), g.distance - rb, 0)
+}
+
+/// Cuts the line from `p` to `q` to what lies above face `f`. False when nothing is left.
+fn cut_line(h: Hull, f: u64, mut p: math.Vec3, mut q: math.Vec3) -> bool {
+    let n = h.planes[f].n
+    let e = h.faces[f]
+    loop {
+        let next = h.edges[e].next
+        let c = h.points[h.edges[e].from]
+        let side = unit(h.points[h.edges[next].from].sub(c)).cross(n)
+        let dp = side.dot(p.sub(c))
+        let dq = side.dot(q.sub(c))
+        if dp > 0.0 && dq > 0.0 { return false }
+        if dp > 0.0 { p = mix(p, q, dp / (dp - dq)) } else if dq > 0.0 { q = mix(p, q, dp / (dp - dq)) }
+        e = next
+        if e == h.faces[f] { break }
+    }
+    p.distance_sq(q) > 1.0e-10
+}
+
+/// Two points of a capsule above face `f`.
+fn touch_face_line(a: Hull, f: u64, p: math.Vec3, q: math.Vec3, radius: f32) -> Touch {
+    let c = p
+    let d = q
+    if !cut_line(a, f, mut c, mut d) { return Touch {} }
+    let plane = a.planes[f]
+    let g0 = plane.gap(c)
+    let g1 = plane.gap(d)
+    if g0 > radius + physics.SPECULATIVE && g1 > radius + physics.SPECULATIVE { return Touch {} }
+    let t = Touch { normal: plane.n, n: 2 }
+    t.point[0] = along(c, -0.5 * (g0 + radius), plane.n)
+    t.point[1] = along(d, -0.5 * (g1 + radius), plane.n)
+    t.gap[0] = g0 - radius
+    t.gap[1] = g1 - radius
+    t.id[0] = 1
+    t.id[1] = 2
+    t
+}
+
+/// A hull against a capsule from `p` to `q` in its frame.
+fn touch_hull_capsule(a: Hull, p: math.Vec3, q: math.Vec3, radius: f32) -> Touch {
+    let g = distance<Hull, Few>(a, Few.line(p, q), Pose {})
+    if g.distance > radius + physics.SPECULATIVE { return Touch {} }
+    if g.distance > 1.0e-5 {
+        // Lying on a face, or nearly so.
+        let f = a.facing(g.normal)
+        if a.planes[f].n.dot(g.normal) > 0.998 {
+            let t = touch_face_line(a, f, p, q, radius)
+            // Not when the nearest end is beside the face.
+            if t.n == 2 && t.least_gap() < g.distance - radius + 0.5 * physics.SLOP { return t }
+        }
+        return one_touch(g.normal, mix(g.a, along(g.b, -radius, g.normal), 0.5), g.distance - radius, 0)
+    }
+    // The line itself is inside: the face or pair of edges that needs the least push.
+    let face: u64 = 0
+    let face_gap = -std.f32.MAX
+    for i in 0..a.planes.len() {
+        let s = physics.least(a.planes[i].gap(p), a.planes[i].gap(q))
+        if s > face_gap {
+            face_gap = s
+            face = i
+        }
+    }
+    let e1 = q.sub(p)
+    let edge = physics.NONE
+    let edge_gap = -std.f32.MAX
+    let middle = mix(p, q, 0.5)
+    for i in 0..a.edges.len() / 2 {
+        let one = a.edges[2 * i]
+        let two = a.edges[2 * i + 1]
+        if a.planes[one.face].n.dot(e1) * a.planes[two.face].n.dot(e1) > 0.0 { continue }
+        let p2 = a.points[one.from]
+        let s = edge_gap_of(p2, a.points[two.from].sub(p2), a.center, p, e1, middle)
+        if s > edge_gap {
+            edge_gap = s
+            edge = (2 * i).to_u32()
+        }
+    }
+    let t = touch_face_line(a, face, p, q, radius)
+    let near = face_gap - radius
+    if t.n > 0 { near = physics.least(t.gap[0], t.gap[1]) }
+    if edge != physics.NONE && (t.n == 0 || edge_gap - radius > 0.9 * near + 0.5 * physics.SLOP) {
+        let p2 = a.points[a.edges[edge].from]
+        let e2 = a.points[a.edges[edge ^ 1].from].sub(p2)
+        if crossing(p2, e2, p, e1) is .Some(x) {
+            let n = unit(e1.cross(e2))
+            if n.dot(p2.sub(a.center)) < 0.0 { n = n.neg() }
+            return one_touch(n, mix(x.a, along(x.b, -radius, n), 0.5), n.dot(x.b.sub(x.a)) - radius, both(edge, OF_A))
+        }
+    }
+    if t.n > 0 { return t }
+    // Neither fits; the deepest face alone still pushes the right way.
+    let plane = a.planes[face]
+    let v = if plane.gap(p) < plane.gap(q) { p } else { q }
+    one_touch(plane.n, along(v, -0.5 * (plane.gap(v) + radius), plane.n), plane.gap(v) - radius, 0)
+}
+
+/// How far two edges are apart along the direction across both, negative while they overlap.
+/// `c1` and `c2` are the middles of their solids. The lowest number for nearly parallel edges.
+fn edge_gap_of(p1: math.Vec3, e1: math.Vec3, c1: math.Vec3, p2: math.Vec3, e2: math.Vec3, c2: math.Vec3) -> f32 {
+    let u = e1.cross(e2)
+    let uu = u.dot(u)
+    if uu < 0.005 * 0.005 * e1.dot(e1) * e2.dot(e2) || !(uu > 1.0e-30) { return -std.f32.MAX }
+    let k = 1.0 / uu.sqrt()
+    let s1 = u.dot(p1.sub(c1))
+    let s2 = u.dot(p2.sub(c2))
+    let is_away = if s1.abs() > s2.abs() { s1 >= 0.0 } else { s2 <= 0.0 }
+    let s = k * u.dot(p2.sub(p1))
+    if is_away { s } else { -s }
+}
+
+/// Where two edges pass each other, if that is between their ends.
+fn crossing(p1: math.Vec3, d1: math.Vec3, p2: math.Vec3, d2: math.Vec3) -> Option<Near> {
+    let a = d1.dot(d1)
+    let b = d1.dot(d2)
+    let e = d2.dot(d2)
+    let r = p1.sub(p2)
+    let det = a * e - b * b
+    if !(det > 1.0e-7 * a * e) { return .None }
+    let c = d1.dot(r)
+    let f = d2.dot(r)
+    let s = (b * f - c * e) / det
+    let t = (a * f - b * c) / det
+    if s < 0.0 || s > 1.0 || t < 0.0 || t > 1.0 { return .None }
+    .Some(Near { a: along(p1, s, d1), b: along(p2, t, d2) })
+}
+
+/// A face and the corner of the other hull that decides its gap, or a pair of edges.
+@derive(Copy)
+struct Found { gap: f32, one: u64, two: u64 }
+
+/// The face of `a` that `b` is furthest from.
+fn best_face(a: Hull, b: Hull, b_at: Pose) -> Found {
+    let r = Turn.new(b_at.q)
+    let best = Found { gap: -std.f32.MAX, one: 0, two: 0 }
+    for i in 0..a.planes.len() {
+        let p = a.planes[i]
+        // The plane in the frame of B.
+        let n = r.undo(p.n)
+        let k = b.support(n.neg())
+        let gap = n.dot(b.points[k]) + p.n.dot(b_at.p) - p.d
+        if gap > best.gap { best = Found { gap: gap, one: i, two: k } }
+    }
+    best
+}
+
+/// The pair of edges with the largest gap among those that can touch each other.
+/// `two` is `u64` NONE when all edges are parallel.
+fn best_edges(a: Hull, b: Hull, b_at: Pose) -> Found {
+    let r = Turn.new(b_at.q)
+    let best = Found { gap: -std.f32.MAX, one: 0, two: 0xFFFF_FFFF }
+    let zero = physics.wide(0.0)
+    let ca = r.undo(a.center.sub(b_at.p))
+    for i in 0..a.edges.len() / 2 {
+        let one = a.edges[2 * i]
+        let two = a.edges[2 * i + 1]
+        let p = a.points[one.from]
+        // Everything in the frame of B, whose edges lie ready side by side.
+        let e = r.undo(a.points[two.from].sub(p))
+        let u = r.undo(a.planes[one.face].n)
+        let v = r.undo(a.planes[two.face].n)
+        let o = r.undo(p.sub(b_at.p))
+        let ex = physics.wide(e.x)
+        let ey = physics.wide(e.y)
+        let ez = physics.wide(e.z)
+        for k in 0..b.edge_eights.len() {
+            let fx = physics.load(b.edge_eights[k].ex)
+            let fy = physics.load(b.edge_eights[k].ey)
+            let fz = physics.load(b.edge_eights[k].ez)
+            // The two edges can touch when the arcs between their face normals cross.
+            let c = physics.load(b.edge_eights[k].ux) * ex + physics.load(b.edge_eights[k].uy) * ey + physics.load(b.edge_eights[k].uz) * ez
+            let d = physics.load(b.edge_eights[k].vx) * ex + physics.load(b.edge_eights[k].vy) * ey + physics.load(b.edge_eights[k].vz) * ez
+            let g = zero - (fx * physics.wide(u.x) + fy * physics.wide(u.y) + fz * physics.wide(u.z))
+            let h = zero - (fx * physics.wide(v.x) + fy * physics.wide(v.y) + fz * physics.wide(v.z))
+            let is_pair = ((c * d) < zero) & ((g * h) < zero) & ((c * h) > zero)
+            if is_pair.bitmask() == 0 { continue }
+            let nx = ey * fz - ez * fy
+            let ny = ez * fx - ex * fz
+            let nz = ex * fy - ey * fx
+            let nn = nx * nx + ny * ny + nz * nz
+            let ff = fx * fx + fy * fy + fz * fz
+            let is_good = is_pair & (nn > physics.wide(2.5e-5 * e.dot(e)) * ff) & (nn > physics.wide(1.0e-30))
+            let px = physics.load(b.edge_eights[k].x)
+            let py = physics.load(b.edge_eights[k].y)
+            let pz = physics.load(b.edge_eights[k].z)
+            let from_a = o.sub(ca)
+            let s1 = nx * physics.wide(from_a.x) + ny * physics.wide(from_a.y) + nz * physics.wide(from_a.z)
+            let s2 = zero - (nx * (px - physics.wide(b.center.x)) + ny * (py - physics.wide(b.center.y)) + nz * (pz - physics.wide(b.center.z)))
+            // Out of A: decided by the hull whose middle is further from its edge.
+            let sign = std.simd.f32x8.select((s1 * s1) > (s2 * s2), s1, s2)
+            let s = nx * (px - physics.wide(o.x)) + ny * (py - physics.wide(o.y)) + nz * (pz - physics.wide(o.z))
+            let gap = std.simd.f32x8.select(sign < zero, zero - s, s) / nn.max(physics.wide(1.0e-30)).sqrt()
+            let valued = std.simd.f32x8.select(is_good, gap, physics.wide(-std.f32.MAX))
+            let most = valued.reduce_max()
+            if most > best.gap {
+                best = Found { gap: most, one: 2 * i, two: 2 * (k * 8 + (valued == physics.wide(most)).bitmask().trailing_zeros().to_u64()) }
+            }
+        }
+    }
+    best
+}
+
+/// The face of `h` that looks most against `n`, seen from corner `v`: of the edges at that corner the
+/// flattest one, and of its two faces the better.
+fn Hull.against(h: Hull, n: math.Vec3, v: u64) -> u64 {
+    let flattest = std.f32.MAX
+    let best = h.leaves[v]
+    let e = best
+    loop {
+        let d = unit(h.points[h.edges[e ^ 1].from].sub(h.points[v]))
+        let s = d.dot(n).abs()
+        if s < flattest {
+            flattest = s
+            best = e
+        }
+        e = h.edges[e ^ 1].next
+        if e == h.leaves[v] { break }
+    }
+    let f = h.edges[best].face
+    let g = h.edges[best ^ 1].face
+    if h.planes[f].n.dot(n) < h.planes[g].n.dot(n) { f.to_u64() } else { g.to_u64() }
+}
+
+/// The part of B's nearest face that lies over face `f` of A, reduced to four points.
+fn touch_face(a: Hull, b: Hull, b_at: Pose, f: u64, corner: u64, mut cuts: Cuts) -> Touch {
+    let plane = a.planes[f]
+    let other = b.against(unrotate(b_at.q, plane.n), corner)
+    let r = Turn.new(b_at.q)
+    cuts.now.clear()
+    let e = b.faces[other]
+    loop {
+        let next = b.edges[e].next
+        let p = r.apply(b.points[b.edges[next].from]).add(b_at.p)
+        cuts.now.push(Cut { p: p, gap: plane.gap(p), id: both(e.to_u32(), next.to_u32()) })
+        e = next
+        if e == b.faces[other] { break }
+    }
+    e = a.faces[f]
+    loop {
+        let next = a.edges[e].next
+        let c = a.points[a.edges[e].from]
+        let side = unit(a.points[a.edges[next].from].sub(c)).cross(plane.n)
+        cut(mut cuts, side, side.dot(c), e.to_u32() | OF_A, plane)
+        if cuts.now.len() < 3 { return Touch {} }
+        e = next
+        if e == a.faces[f] { break }
+    }
+    let nearest = std.f32.MAX
+    for c in cuts.now { nearest = physics.least(nearest, c.gap) }
+    if nearest >= physics.SPECULATIVE { return Touch {} }
+    // Halfway between both surfaces, so that the points stay when A and B swap roles.
+    for i in 0..cuts.now.len() { cuts.now[i].p = along(cuts.now[i].p, -0.5 * cuts.now[i].gap, plane.n) }
+    four_of(mut cuts.now, plane.n)
+}
+
+/// Cuts the polygon to one side of a plane.
+fn cut(mut cuts: Cuts, n: math.Vec3, d: f32, edge: u32, face: Plane) {
+    cuts.next.clear()
+    let one = cuts.now[cuts.now.len() - 1]
+    let d1 = n.dot(one.p) - d
+    for i in 0..cuts.now.len() {
+        let two = cuts.now[i]
+        let d2 = n.dot(two.p) - d
+        if (d1 <= 0.0) != (d2 <= 0.0) {
+            let p = along(one.p, d1 / (d1 - d2), two.p.sub(one.p))
+            let id = if d1 <= 0.0 { (two.id & 0xFFFF_0000) | edge } else { (edge << 16) | (one.id & 0xFFFF) }
+            cuts.next.push(Cut { p: p, gap: face.gap(p), id: id })
+        }
+        if d2 <= 0.0 { cuts.next.push(two) }
+        one = two
+        d1 = d2
+    }
+    std.mem.swap(mut cuts.now, mut cuts.next)
+}
+
+/// Of many points the four that hold best: one at the edge, the furthest from it, and the two that
+/// span the largest area. A slight preference for the first of equals keeps the choice steady.
+fn four_of(mut ps: Vec<Cut>, n: math.Vec3) -> Touch {
+    let t = Touch { normal: n }
+    if ps.len() <= 4 {
+        for i in 0..ps.len() { t.take(ps[i]) }
+        return t
+    }
+    let least = physics.SPECULATIVE * physics.SPECULATIVE
+    // A direction with no relation to the axes along which boxes lie.
+    let way = askew(n)
+    let best = ps.len()
+    let score = -std.f32.MAX
+    for i in 0..ps.len() {
+        if ps[i].gap > physics.SPECULATIVE { continue }
+        let s = way.dot(ps[i].p) - ps[i].gap
+        if 0.95 * s > score {
+            score = s
+            best = i
+        }
+    }
+    if best == ps.len() { return t }
+    let a = t.pick(mut ps, best)
+    score = 0.0
+    best = ps.len()
+    for i in 0..ps.len() {
+        let d = ps[i].p.sub(a)
+        let flat = along(d, -d.dot(n), n)
+        let deep = physics.most(0.0, -ps[i].gap)
+        let s = flat.dot(flat) + 4.0 * deep * deep
+        if 0.95 * s > score {
+            score = s
+            best = i
+        }
+    }
+    if score < least || best == ps.len() { return t }
+    let b = t.pick(mut ps, best)
+    let ba = b.sub(a)
+    score = least
+    best = ps.len()
+    let sign: f32 = 1.0
+    for i in 0..ps.len() {
+        let area = n.dot(ba.cross(ps[i].p.sub(a)))
+        if 0.95 * area.abs() >= score {
+            score = area.abs()
+            best = i
+            sign = if area < 0.0 { -1.0 } else { 1.0 }
+        }
+    }
+    if best == ps.len() { return t }
+    let c = t.pick(mut ps, best)
+    score = least
+    best = ps.len()
+    for i in 0..ps.len() {
+        let p = ps[i].p
+        let u1 = sign * n.dot(p.sub(a).cross(ba))
+        let u2 = sign * n.dot(p.sub(b).cross(c.sub(b)))
+        let u3 = sign * n.dot(p.sub(c).cross(a.sub(c)))
+        let s = physics.most(u1, physics.most(u2, u3))
+        if 0.95 * s > score {
+            score = s
+            best = i
+        }
+    }
+    if best < ps.len() { t.take(ps[best]) }
+    t
+}
+
+@inline
+fn Touch.take(mut t: Touch, c: Cut) {
+    t.point[t.n] = c.p
+    t.gap[t.n] = c.gap
+    t.id[t.n] = c.id
+    t.n += 1
+}
+
+/// Takes a point out of the list.
+@inline
+fn Touch.pick(mut t: Touch, mut ps: Vec<Cut>, i: u64) -> math.Vec3 {
+    let c = ps[i]
+    t.take(c)
+    ps[i] = ps[ps.len() - 1]
+    ps.truncate(ps.len() - 1)
+    c.p
+}
+
+/// A direction at a right angle to `v`, unlike [[across]] not along an axis when `v` is.
+fn askew(v: math.Vec3) -> math.Vec3 {
+    let a: f32 = 0.67
+    let b: f32 = -0.42
+    unit(if !physics.is_within(v.x, 0.5) {
+        vec(a * v.y + b * v.z, -a * v.x, -b * v.x)
+    } else if !physics.is_within(v.y, 0.5) {
+        vec(a * v.y, -a * v.x + b * v.z, -b * v.y)
+    } else {
+        vec(a * v.z, b * v.z, -a * v.x - b * v.y)
+    })
+}
+
+/// [[touch_face]] with the face on B, turned back into the frame of A.
+fn touch_face_b(a: Hull, b: Hull, b_at: Pose, f: u64, corner: u64, mut cuts: Cuts) -> Touch {
+    let t = touch_face(b, a, b_at.to(Pose {}), f, corner, mut cuts)
+    t.normal = rotate(b_at.q, t.normal).neg()
+    for i in 0..t.n {
+        t.point[i] = b_at.apply(t.point[i])
+        t.id[i] = t.id[i] ^ 0x8000_8000
+    }
+    t
+}
+
+fn touch_edges(a: Hull, b: Hull, b_at: Pose, i: u64, j: u64) -> Touch {
+    let p1 = a.points[a.edges[i].from]
+    let e1 = a.points[a.edges[i ^ 1].from].sub(p1)
+    let p2 = b_at.apply(b.points[b.edges[j].from])
+    let e2 = b_at.apply(b.points[b.edges[j ^ 1].from]).sub(p2)
+    match crossing(p1, e1, p2, e2) {
+        .Some(x) => {
+            let n = unit(e1.cross(e2))
+            let s1 = n.dot(p1.sub(a.center))
+            let s2 = n.dot(p2.sub(b_at.apply(b.center)))
+            let is_away = if s1.abs() > s2.abs() { s1 >= 0.0 } else { s2 <= 0.0 }
+            if !is_away { n = n.neg() }
+            one_touch(n, mix(x.a, x.b, 0.5), n.dot(x.b.sub(x.a)), both(i.to_u32() | OF_A, j.to_u32()))
+        }
+        .None => Touch {}
+    }
+}
+
+fn Touch.least_gap(t: Touch) -> f32 {
+    let g = std.f32.MAX
+    for i in 0..t.n { g = physics.least(g, t.gap[i]) }
+    g
+}
+
+/// Two hulls, `b` at `b_at` in the frame of `a`. Looks at the axis of the last step first, which
+/// nearly always still decides.
+fn touch_hulls(a: Hull, b: Hull, b_at: Pose, mut axis: Axis, mut cuts: Cuts) -> Touch {
+    let i = axis.a.to_u64()
+    let j = axis.b.to_u64()
+    match axis.kind {
+        .None => {}
+        .FaceA => {
+            let p = a.planes[i]
+            let k = b.support(unrotate(b_at.q, p.n).neg())
+            if p.gap(b_at.apply(b.points[k])) >= physics.SPECULATIVE { return Touch {} }
+            let t = touch_face(a, b, b_at, i, k, mut cuts)
+            if t.n > 0 && (t.least_gap() - axis.gap).abs() < physics.SLOP { return t }
+        }
+        .FaceB => {
+            let p = b.planes[j]
+            let k = a.support(rotate(b_at.q, p.n).neg())
+            if p.gap(b_at.undo(a.points[k])) >= physics.SPECULATIVE { return Touch {} }
+            let t = touch_face_b(a, b, b_at, j, k, mut cuts)
+            if t.n > 0 && (t.least_gap() - axis.gap).abs() < physics.SLOP { return t }
+        }
+        .Edges => {
+            let one = a.edges[i]
+            let two = a.edges[i ^ 1]
+            let three = b.edges[j]
+            let four = b.edges[j ^ 1]
+            let p1 = a.points[one.from]
+            let e1 = a.points[two.from].sub(p1)
+            let p2 = b_at.apply(b.points[three.from])
+            let e2 = b_at.apply(b.points[four.from]).sub(p2)
+            let c = rotate(b_at.q, b.planes[three.face].n).dot(e1)
+            let d = rotate(b_at.q, b.planes[four.face].n).dot(e1)
+            let g = -a.planes[one.face].n.dot(e2)
+            let h = -a.planes[two.face].n.dot(e2)
+            if c * d < 0.0 && g * h < 0.0 && c * h > 0.0 {
+                if edge_gap_of(p1, e1, a.center, p2, e2, b_at.apply(b.center)) > physics.SPECULATIVE { return Touch {} }
+                let t = touch_edges(a, b, b_at, i, j)
+                if t.n > 0 && (t.gap[0] - axis.gap).abs() < physics.SLOP { return t }
+            }
+        }
+    }
+    axis = Axis {}
+    let fa = best_face(a, b, b_at)
+    if fa.gap > physics.SPECULATIVE {
+        axis = Axis { kind: .FaceA, a: fa.one.to_u16(), gap: fa.gap }
+        return Touch {}
+    }
+    let fb = best_face(b, a, b_at.to(Pose {}))
+    if fb.gap > physics.SPECULATIVE {
+        axis = Axis { kind: .FaceB, b: fb.one.to_u16(), gap: fb.gap }
+        return Touch {}
+    }
+    let fe = best_edges(a, b, b_at)
+    if fe.gap > physics.SPECULATIVE {
+        axis = Axis { kind: .Edges, a: fe.one.to_u16(), b: fe.two.to_u16(), gap: fe.gap }
+        return Touch {}
+    }
+    // A face makes up to four points and so holds better than an edge; it needs the edge to be
+    // clearly the better way out to lose.
+    let t = Touch {}
+    if fb.gap > fa.gap + 0.5 * physics.SLOP {
+        t = touch_face_b(a, b, b_at, fb.one, fb.two, mut cuts)
+        if t.n > 0 { axis = Axis { kind: .FaceB, b: fb.one.to_u16(), gap: t.least_gap() } }
+    } else {
+        t = touch_face(a, b, b_at, fa.one, fa.two, mut cuts)
+        if t.n > 0 { axis = Axis { kind: .FaceA, a: fa.one.to_u16(), gap: t.least_gap() } }
+    }
+    // Or when the edges are the way out and the face points show much less overlap than there is.
+    let is_hidden = axis.gap > fe.gap + physics.SLOP && fe.gap > physics.most(fa.gap, fb.gap)
+    if fe.two != 0xFFFF_FFFF && (t.n == 0 || is_hidden || fe.gap > 0.9 * axis.gap + 0.5 * physics.SLOP) {
+        let u = touch_edges(a, b, b_at, fe.one, fe.two)
+        if u.n > 0 {
+            axis = Axis { kind: .Edges, a: fe.one.to_u16(), b: fe.two.to_u16(), gap: u.gap[0] }
+            return u
+        }
+    }
+    if t.n > 0 || fa.gap > 0.0 || fb.gap > 0.0 { return t }
+    // They overlap, but the nearest features miss each other, as thin things lying askew do. Try the
+    // other hull's face.
+    if fb.gap > fa.gap + 0.5 * physics.SLOP {
+        t = touch_face(a, b, b_at, fa.one, fa.two, mut cuts)
+        if t.n > 0 { axis = Axis { kind: .FaceA, a: fa.one.to_u16(), gap: t.least_gap() } }
+    } else {
+        t = touch_face_b(a, b, b_at, fb.one, fb.two, mut cuts)
+        if t.n > 0 { axis = Axis { kind: .FaceB, b: fb.one.to_u16(), gap: t.least_gap() } }
+    }
+    if t.n > 0 { return t }
+    // The corner that is deepest in the better face keeps them from falling through.
+    if fb.gap > fa.gap {
+        let n = rotate(b_at.q, b.planes[fb.one].n).neg()
+        return one_touch(n, a.points[fb.two], fb.gap, both(fb.one.to_u32(), fb.two.to_u32()) ^ 0x8000_8000)
+    }
+    one_touch(a.planes[fa.one].n, b_at.apply(b.points[fa.two]), fa.gap, both(fa.one.to_u32(), fa.two.to_u32()))
+}

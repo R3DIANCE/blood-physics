@@ -1,0 +1,542 @@
+/// The contact solver: soft steps with substeps, eight contacts of one colour at a time.
+/// The method is that of Box3D by Erin Catto (MIT), with friction as one force and one twist for all
+/// points of a contact; see THIRD_PARTY.md. The data layout is this package's own.
+namespace physics3
+
+/// What the solver changes about a body, relative to where the step began.
+@derive(Copy)
+struct State {
+    v: math.Vec3 = math.Vec3.ZERO
+    w: math.Vec3 = math.Vec3.ZERO
+    dp: math.Vec3 = math.Vec3.ZERO
+    dq: math.Quat = math.Quat.IDENTITY
+}
+
+/// A state as it is stored: two rows of eight numbers, because only then the compiler loads eight
+/// bodies with eight instructions. Number 0 stands for every static body.
+@repr(C)
+@derive(Copy)
+struct Slot { speed: [f32; 8], place: [f32; 8] }
+
+@inline(always)
+fn State.close(s: State) -> Slot {
+    Slot { speed: [s.v.x, s.v.y, s.v.z, s.w.x, s.w.y, s.w.z, 0.0, 0.0], place: [s.dp.x, s.dp.y, s.dp.z, 0.0, s.dq.x, s.dq.y, s.dq.z, s.dq.w] }
+}
+@inline(always)
+fn Slot.open(s: Slot) -> State {
+    let p = s.place
+    State { v: s.v(), w: s.w(), dp: vec(p[0], p[1], p[2]), dq: math.Quat { x: p[4], y: p[5], z: p[6], w: p[7] } }
+}
+@inline(always)
+fn Slot.v(s: Slot) -> math.Vec3 { vec(s.speed[0], s.speed[1], s.speed[2]) }
+@inline(always)
+fn Slot.w(s: Slot) -> math.Vec3 { vec(s.speed[3], s.speed[4], s.speed[5]) }
+@inline(always)
+fn Slot.set_speed(mut s: Slot, v: math.Vec3, w: math.Vec3) { s.speed = [v.x, v.y, v.z, w.x, w.y, w.z, 0.0, 0.0] }
+
+/// Eight vectors.
+@derive(Copy)
+struct Vecs { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+
+@inline(always)
+fn vecs(x: [f32; 8], y: [f32; 8], z: [f32; 8]) -> Vecs { Vecs { x: physics.load(x), y: physics.load(y), z: physics.load(z) } }
+@inline(always)
+fn Vecs.dot(a: Vecs, b: Vecs) -> simd<f32, 8> { physics.plus(physics.plus(a.x * b.x, a.y, b.y), a.z, b.z) }
+@inline(always)
+fn Vecs.cross(a: Vecs, b: Vecs) -> Vecs {
+    Vecs { x: physics.minus(a.y * b.z, a.z, b.y), y: physics.minus(a.z * b.x, a.x, b.z), z: physics.minus(a.x * b.y, a.y, b.x) }
+}
+@inline(always)
+fn Vecs.add(a: Vecs, b: Vecs) -> Vecs { Vecs { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always)
+fn Vecs.sub(a: Vecs, b: Vecs) -> Vecs { Vecs { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always)
+fn Vecs.scale(a: Vecs, s: simd<f32, 8>) -> Vecs { Vecs { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+/// `a + b * s`
+@inline(always)
+fn Vecs.plus(a: Vecs, b: Vecs, s: simd<f32, 8>) -> Vecs { Vecs { x: physics.plus(a.x, b.x, s), y: physics.plus(a.y, b.y, s), z: physics.plus(a.z, b.z, s) } }
+/// `a - b * s`
+@inline(always)
+fn Vecs.minus(a: Vecs, b: Vecs, s: simd<f32, 8>) -> Vecs { Vecs { x: physics.minus(a.x, b.x, s), y: physics.minus(a.y, b.y, s), z: physics.minus(a.z, b.z, s) } }
+
+/// The velocities of eight bodies.
+@derive(Copy)
+struct Speeds { v: Vecs, w: Vecs }
+
+@inline(always)
+fn speeds(st: Vec<Slot>, i: [u32; 8]) -> Speeds {
+    let m = physics.Rows {
+        r0: physics.load(st[i[0]].speed), r1: physics.load(st[i[1]].speed), r2: physics.load(st[i[2]].speed), r3: physics.load(st[i[3]].speed),
+        r4: physics.load(st[i[4]].speed), r5: physics.load(st[i[5]].speed), r6: physics.load(st[i[6]].speed), r7: physics.load(st[i[7]].speed),
+    }.turned(true)
+    Speeds { v: Vecs { x: m.r0, y: m.r1, z: m.r2 }, w: Vecs { x: m.r3, y: m.r4, z: m.r5 } }
+}
+
+@inline(always)
+fn keep_speeds(mut st: Vec<Slot>, i: [u32; 8], s: Speeds) {
+    let zero = physics.wide(0.0)
+    let t = physics.Rows { r0: s.v.x, r1: s.v.y, r2: s.v.z, r3: s.w.x, r4: s.w.y, r5: s.w.z, r6: zero, r7: zero }.turned(true)
+    st[i[0]].speed = physics.store(t.r0)
+    st[i[1]].speed = physics.store(t.r1)
+    st[i[2]].speed = physics.store(t.r2)
+    st[i[3]].speed = physics.store(t.r3)
+    st[i[4]].speed = physics.store(t.r4)
+    st[i[5]].speed = physics.store(t.r5)
+    st[i[6]].speed = physics.store(t.r6)
+    st[i[7]].speed = physics.store(t.r7)
+}
+
+/// How far eight bodies have moved, and a direction as seen after undoing their turn: the gap of a
+/// point is then a product with its fixed anchor.
+@derive(Copy)
+struct Places { dp: Vecs, n: Vecs }
+
+@inline(always)
+fn places(st: Vec<Slot>, i: [u32; 8], n: Vecs) -> Places {
+    let m = physics.Rows {
+        r0: physics.load(st[i[0]].place), r1: physics.load(st[i[1]].place), r2: physics.load(st[i[2]].place), r3: physics.load(st[i[3]].place),
+        r4: physics.load(st[i[4]].place), r5: physics.load(st[i[5]].place), r6: physics.load(st[i[6]].place), r7: physics.load(st[i[7]].place),
+    }.turned(true)
+    let two = physics.wide(2.0)
+    let q = Vecs { x: m.r4, y: m.r5, z: m.r6 }
+    let t = n.cross(q).scale(two)
+    Places { dp: Vecs { x: m.r0, y: m.r1, z: m.r2 }, n: n.plus(t, m.r7).add(t.cross(q)) }
+}
+
+const NIL: [f32; 8] = [0.0; 8]
+
+/// One point of eight contacts.
+@derive(Copy)
+struct BlockPoint {
+    ax: [f32; 8] = NIL
+    ay: [f32; 8] = NIL
+    az: [f32; 8] = NIL
+    bx: [f32; 8] = NIL
+    by: [f32; 8] = NIL
+    bz: [f32; 8] = NIL
+    /// The gap without the share of the anchors, which is added again as the bodies turn.
+    gap: [f32; 8] = NIL
+    speed: [f32; 8] = NIL
+    mass: [f32; 8] = NIL
+    normal: [f32; 8] = NIL
+    total: [f32; 8] = NIL
+    bounce: [f32; 8] = NIL
+    /// How far from the middle of the points it is, for the twisting friction.
+    lever: [f32; 8] = NIL
+}
+
+/// Eight symmetric matrices.
+@derive(Copy)
+struct Inertias {
+    xx: [f32; 8] = NIL
+    yy: [f32; 8] = NIL
+    zz: [f32; 8] = NIL
+    xy: [f32; 8] = NIL
+    xz: [f32; 8] = NIL
+    yz: [f32; 8] = NIL
+}
+
+@inline(always)
+fn Inertias.set(mut m: Inertias, i: u64, x: Inertia) {
+    m.xx[i] = x.xx
+    m.yy[i] = x.yy
+    m.zz[i] = x.zz
+    m.xy[i] = x.xy
+    m.xz[i] = x.xz
+    m.yz[i] = x.yz
+}
+
+@inline(always)
+fn Inertias.apply(m: Inertias, v: Vecs) -> Vecs {
+    let xy = physics.load(m.xy)
+    let xz = physics.load(m.xz)
+    let yz = physics.load(m.yz)
+    Vecs {
+        x: physics.plus(physics.plus(physics.load(m.xx) * v.x, xy, v.y), xz, v.z),
+        y: physics.plus(physics.plus(xy * v.x, physics.load(m.yy), v.y), yz, v.z),
+        z: physics.plus(physics.plus(xz * v.x, yz, v.y), physics.load(m.zz), v.z),
+    }
+}
+
+/// Eight contacts that share no dynamic body. Unused lanes have no mass and act on body 0.
+@derive(Copy)
+struct Block {
+    contact: [u32; 8] = [0xFFFF_FFFF; 8]
+    a: [u32; 8] = [0; 8]
+    b: [u32; 8] = [0; 8]
+    /// The most points any of the eight has.
+    n: u32 = 0
+    has_rolling: bool = false
+    has_bounce: bool = false
+    nx: [f32; 8] = NIL
+    ny: [f32; 8] = NIL
+    nz: [f32; 8] = NIL
+    /// One direction along the surface; the other is across it.
+    tx: [f32; 8] = NIL
+    ty: [f32; 8] = NIL
+    tz: [f32; 8] = NIL
+    ma: [f32; 8] = NIL
+    mb: [f32; 8] = NIL
+    ia: Inertias = Inertias {}
+    ib: Inertias = Inertias {}
+    bias: [f32; 8] = NIL
+    soft_mass: [f32; 8] = NIL
+    soft_impulse: [f32; 8] = NIL
+    friction: [f32; 8] = NIL
+    restitution: [f32; 8] = NIL
+    /// The middle of the points, where friction acts.
+    oax: [f32; 8] = NIL
+    oay: [f32; 8] = NIL
+    oaz: [f32; 8] = NIL
+    obx: [f32; 8] = NIL
+    oby: [f32; 8] = NIL
+    obz: [f32; 8] = NIL
+    belt1: [f32; 8] = NIL
+    belt2: [f32; 8] = NIL
+    /// The inverse of the 2 by 2 matrix of both friction directions.
+    m11: [f32; 8] = NIL
+    m12: [f32; 8] = NIL
+    m22: [f32; 8] = NIL
+    friction1: [f32; 8] = NIL
+    friction2: [f32; 8] = NIL
+    twist_mass: [f32; 8] = NIL
+    twist: [f32; 8] = NIL
+    rolling: [f32; 8] = NIL
+    rolling_mass: Inertias = Inertias {}
+    rollx: [f32; 8] = NIL
+    rolly: [f32; 8] = NIL
+    rollz: [f32; 8] = NIL
+    p: [BlockPoint; 4] = [BlockPoint {}; 4]
+}
+
+/// Copies one contact into a lane. [[Block.finish]] works out the rest for all eight at once.
+@inline(always)
+fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ma: Inverse, mb: Inverse, soft: physics.Soft, st: Vec<Slot>) {
+    k.contact[i] = e
+    k.a[i] = a
+    k.b[i] = b
+    if c.n > k.n { k.n = c.n }
+    let n = c.normal
+    let t1 = across(n)
+    k.nx[i] = n.x
+    k.ny[i] = n.y
+    k.nz[i] = n.z
+    k.tx[i] = t1.x
+    k.ty[i] = t1.y
+    k.tz[i] = t1.z
+    k.ma[i] = ma.mass
+    k.mb[i] = mb.mass
+    k.ia.set(i, ma.inertia)
+    k.ib.set(i, mb.inertia)
+    k.bias[i] = soft.bias * soft.mass
+    k.soft_mass[i] = soft.mass
+    k.soft_impulse[i] = soft.impulse
+    k.friction[i] = c.friction
+    k.restitution[i] = c.restitution
+    let is_heard = c.restitution > 0.0 || (c.flags & HIT_EVENTS) != 0
+    if c.restitution > 0.0 { k.has_bounce = true }
+    for j in 0..c.n {
+        let p = c.p[j]
+        k.p[j].ax[i] = p.ra.x
+        k.p[j].ay[i] = p.ra.y
+        k.p[j].az[i] = p.ra.z
+        k.p[j].bx[i] = p.rb.x
+        k.p[j].by[i] = p.rb.y
+        k.p[j].bz[i] = p.rb.z
+        k.p[j].gap[i] = p.gap
+        // Marks the point as there.
+        k.p[j].mass[i] = 1.0
+        k.p[j].normal[i] = p.normal
+        if is_heard {
+            let va = st[a].v().add(st[a].w().cross(p.ra))
+            let vb = st[b].v().add(st[b].w().cross(p.rb))
+            k.p[j].speed[i] = vb.sub(va).dot(n)
+        }
+    }
+    let t2 = t1.cross(n)
+    k.belt1[i] = c.belt.dot(t1)
+    k.belt2[i] = c.belt.dot(t2)
+    // Kept as a vector, since the directions along the surface change with the normal.
+    k.friction1[i] = c.friction_impulse.dot(t1)
+    k.friction2[i] = c.friction_impulse.dot(t2)
+    k.twist[i] = c.twist_impulse
+    if c.rolling > 0.0 {
+        k.has_rolling = true
+        k.rolling[i] = c.rolling
+        k.rolling_mass.set(i, ma.inertia.add(mb.inertia).inverse())
+        k.rollx[i] = c.rolling_impulse.x
+        k.rolly[i] = c.rolling_impulse.y
+        k.rollz[i] = c.rolling_impulse.z
+    }
+}
+
+/// The effective masses, once every lane is filled. Points that are not there keep a mass of 0.
+@inline(always)
+fn Block.finish(mut k: Block) {
+    let zero = physics.wide(0.0)
+    let n = vecs(k.nx, k.ny, k.nz)
+    let t1 = vecs(k.tx, k.ty, k.tz)
+    let t2 = t1.cross(n)
+    let m_sum = physics.load(k.ma) + physics.load(k.mb)
+    let oa = Vecs { x: zero, y: zero, z: zero }
+    let ob = oa
+    let count = zero
+    for j in 0..k.n {
+        oa = oa.add(vecs(k.p[j].ax, k.p[j].ay, k.p[j].az))
+        ob = ob.add(vecs(k.p[j].bx, k.p[j].by, k.p[j].bz))
+        count = count + physics.load(k.p[j].mass)
+    }
+    let share = physics.one_over(count)
+    oa = oa.scale(share)
+    ob = ob.scale(share)
+    for j in 0..k.n {
+        let ra = vecs(k.p[j].ax, k.p[j].ay, k.p[j].az)
+        let rb = vecs(k.p[j].bx, k.p[j].by, k.p[j].bz)
+        k.p[j].gap = physics.store(physics.load(k.p[j].gap) - rb.sub(ra).dot(n))
+        let na = ra.cross(n)
+        let nb = rb.cross(n)
+        let x = m_sum + na.dot(k.ia.apply(na)) + nb.dot(k.ib.apply(nb))
+        k.p[j].mass = physics.store(physics.load(k.p[j].mass) * physics.one_over(x))
+        let off = ra.sub(oa)
+        k.p[j].lever = physics.store(off.dot(off).sqrt())
+    }
+    k.oax = physics.store(oa.x)
+    k.oay = physics.store(oa.y)
+    k.oaz = physics.store(oa.z)
+    k.obx = physics.store(ob.x)
+    k.oby = physics.store(ob.y)
+    k.obz = physics.store(ob.z)
+    let a1 = oa.cross(t1)
+    let a2 = oa.cross(t2)
+    let b1 = ob.cross(t1)
+    let b2 = ob.cross(t2)
+    let ia1 = k.ia.apply(a1)
+    let ib1 = k.ib.apply(b1)
+    let k11 = m_sum + a1.dot(ia1) + b1.dot(ib1)
+    let k22 = m_sum + a2.dot(k.ia.apply(a2)) + b2.dot(k.ib.apply(b2))
+    let k12 = a2.dot(ia1) + b2.dot(ib1)
+    let d = physics.one_over(k11 * k22 - k12 * k12)
+    k.m11 = physics.store(d * k22)
+    k.m12 = physics.store(zero - d * k12)
+    k.m22 = physics.store(d * k11)
+    k.twist_mass = physics.store(physics.one_over(n.dot(k.ia.apply(n)) + n.dot(k.ib.apply(n))))
+}
+
+/// Applies the impulses of the last substep again, which gets most of the way.
+fn warm_start(mut cs: Vec<Block>, mut st: Vec<Slot>) {
+    for i in 0..cs.len() {
+        let n = vecs(cs[i].nx, cs[i].ny, cs[i].nz)
+        let t1 = vecs(cs[i].tx, cs[i].ty, cs[i].tz)
+        let t2 = t1.cross(n)
+        let zero = physics.wide(0.0)
+        let sum = zero
+        // The anchors weighted by their impulses, so that the crossing is done once.
+        let ra = Vecs { x: zero, y: zero, z: zero }
+        let rb = ra
+        for j in 0..cs[i].n {
+            let pn = physics.load(cs[i].p[j].normal)
+            cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + pn)
+            sum = sum + pn
+            ra = ra.plus(vecs(cs[i].p[j].ax, cs[i].p[j].ay, cs[i].p[j].az), pn)
+            rb = rb.plus(vecs(cs[i].p[j].bx, cs[i].p[j].by, cs[i].p[j].bz), pn)
+        }
+        let f = t1.scale(physics.load(cs[i].friction1)).add(t2.scale(physics.load(cs[i].friction2)))
+        let p = n.scale(sum).add(f)
+        let turn = n.scale(physics.load(cs[i].twist))
+        if cs[i].has_rolling { turn = turn.add(vecs(cs[i].rollx, cs[i].rolly, cs[i].rollz)) }
+        let la = ra.cross(n).add(vecs(cs[i].oax, cs[i].oay, cs[i].oaz).cross(f)).add(turn)
+        let lb = rb.cross(n).add(vecs(cs[i].obx, cs[i].oby, cs[i].obz).cross(f)).add(turn)
+        let a = speeds(st, cs[i].a)
+        a.v = a.v.minus(p, physics.load(cs[i].ma))
+        a.w = a.w.sub(cs[i].ia.apply(la))
+        keep_speeds(mut st, cs[i].a, a)
+        let b = speeds(st, cs[i].b)
+        b.v = b.v.plus(p, physics.load(cs[i].mb))
+        b.w = b.w.add(cs[i].ib.apply(lb))
+        keep_speeds(mut st, cs[i].b, b)
+    }
+}
+
+/// The present gap of a point.
+@inline(always)
+fn gap_now(p: BlockPoint, apart: simd<f32, 8>, na: Vecs, nb: Vecs) -> simd<f32, 8> {
+    physics.load(p.gap) + apart + (vecs(p.bx, p.by, p.bz).dot(nb) - vecs(p.ax, p.ay, p.az).dot(na))
+}
+
+/// Pushes overlapping bodies apart with a soft spring. No friction yet.
+fn push_apart(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32, max_push: f32) {
+    let zero = physics.wide(0.0)
+    let one = physics.wide(1.0)
+    let rate = physics.wide(inv_h)
+    let slowest = physics.wide(-max_push)
+    for i in 0..cs.len() {
+        let n = vecs(cs[i].nx, cs[i].ny, cs[i].nz)
+        let at_a = places(st, cs[i].a, n)
+        let at_b = places(st, cs[i].b, n)
+        let apart = at_b.dp.sub(at_a.dp).dot(n)
+        let a = speeds(st, cs[i].a)
+        let b = speeds(st, cs[i].b)
+        let ma = n.scale(physics.load(cs[i].ma))
+        let mb = n.scale(physics.load(cs[i].mb))
+        let bias = physics.load(cs[i].bias)
+        let soft_mass = physics.load(cs[i].soft_mass)
+        let soft_impulse = physics.load(cs[i].soft_impulse)
+        for j in 0..cs[i].n {
+            let s = gap_now(cs[i].p[j], apart, at_a.n, at_b.n)
+            let push = physics.where_above(s, s * rate, (bias * s).max(slowest))
+            let m = physics.where_above(s, one, soft_mass)
+            let k = physics.where_above(s, zero, soft_impulse)
+            let na = vecs(cs[i].p[j].ax, cs[i].p[j].ay, cs[i].p[j].az).cross(n)
+            let nb = vecs(cs[i].p[j].bx, cs[i].p[j].by, cs[i].p[j].bz).cross(n)
+            let vn = b.v.sub(a.v).dot(n) + (b.w.dot(nb) - a.w.dot(na))
+            let old = physics.load(cs[i].p[j].normal)
+            let new = physics.minus(physics.minus(old, k, old), physics.load(cs[i].p[j].mass), physics.plus(push, m, vn)).max(zero)
+            let d = new - old
+            cs[i].p[j].normal = physics.store(new)
+            cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + d)
+            a.v = a.v.minus(ma, d)
+            a.w = a.w.sub(cs[i].ia.apply(na.scale(d)))
+            b.v = b.v.plus(mb, d)
+            b.w = b.w.add(cs[i].ib.apply(nb.scale(d)))
+        }
+        keep_speeds(mut st, cs[i].a, a)
+        keep_speeds(mut st, cs[i].b, b)
+    }
+}
+
+/// The factor that shortens a vector whose squared length is `ss` to `most`.
+@inline(always)
+fn shortened(ss: simd<f32, 8>, most: simd<f32, 8>) -> simd<f32, 8> {
+    physics.where_above(ss - most * most, most / (ss.max(physics.wide(0.0)).sqrt() + physics.wide(1.1920929e-7)), physics.wide(1.0))
+}
+
+/// Takes the speed that [[push_apart]] added out again and applies rolling resistance and friction.
+fn relax(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32) {
+    let zero = physics.wide(0.0)
+    let rate = physics.wide(inv_h)
+    for i in 0..cs.len() {
+        let n = vecs(cs[i].nx, cs[i].ny, cs[i].nz)
+        let at_a = places(st, cs[i].a, n)
+        let at_b = places(st, cs[i].b, n)
+        let apart = at_b.dp.sub(at_a.dp).dot(n)
+        let a = speeds(st, cs[i].a)
+        let b = speeds(st, cs[i].b)
+        let ma = physics.load(cs[i].ma)
+        let mb = physics.load(cs[i].mb)
+        let na_m = n.scale(ma)
+        let nb_m = n.scale(mb)
+        let sum = zero
+        let levers = zero
+        for j in 0..cs[i].n {
+            let s = gap_now(cs[i].p[j], apart, at_a.n, at_b.n)
+            let push = s.max(zero) * rate
+            let na = vecs(cs[i].p[j].ax, cs[i].p[j].ay, cs[i].p[j].az).cross(n)
+            let nb = vecs(cs[i].p[j].bx, cs[i].p[j].by, cs[i].p[j].bz).cross(n)
+            let vn = b.v.sub(a.v).dot(n) + (b.w.dot(nb) - a.w.dot(na))
+            let old = physics.load(cs[i].p[j].normal)
+            let new = physics.minus(old, physics.load(cs[i].p[j].mass), vn + push).max(zero)
+            let d = new - old
+            sum = sum + new
+            levers = physics.plus(levers, physics.load(cs[i].p[j].lever), new)
+            cs[i].p[j].normal = physics.store(new)
+            cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + d)
+            a.v = a.v.minus(na_m, d)
+            a.w = a.w.sub(cs[i].ia.apply(na.scale(d)))
+            b.v = b.v.plus(nb_m, d)
+            b.w = b.w.add(cs[i].ib.apply(nb.scale(d)))
+        }
+        // What only turns: rolling resistance, then the twist about the normal.
+        let turn = Vecs { x: zero, y: zero, z: zero }
+        if cs[i].has_rolling {
+            let old = vecs(cs[i].rollx, cs[i].rolly, cs[i].rollz)
+            let new = old.sub(cs[i].rolling_mass.apply(b.w.sub(a.w)))
+            new = new.scale(shortened(new.dot(new), physics.load(cs[i].rolling) * sum))
+            cs[i].rollx = physics.store(new.x)
+            cs[i].rolly = physics.store(new.y)
+            cs[i].rollz = physics.store(new.z)
+            let d = new.sub(old)
+            a.w = a.w.sub(cs[i].ia.apply(d))
+            b.w = b.w.add(cs[i].ib.apply(d))
+        }
+        let friction = physics.load(cs[i].friction)
+        let twist_most = friction * levers
+        let twist_old = physics.load(cs[i].twist)
+        let twist = (twist_old - physics.load(cs[i].twist_mass) * b.w.sub(a.w).dot(n)).min(twist_most).max(zero - twist_most)
+        cs[i].twist = physics.store(twist)
+        turn = n.scale(twist - twist_old)
+        a.w = a.w.sub(cs[i].ia.apply(turn))
+        b.w = b.w.add(cs[i].ib.apply(turn))
+        let t1 = vecs(cs[i].tx, cs[i].ty, cs[i].tz)
+        let t2 = t1.cross(n)
+        let oa = vecs(cs[i].oax, cs[i].oay, cs[i].oaz)
+        let ob = vecs(cs[i].obx, cs[i].oby, cs[i].obz)
+        let v = b.v.add(b.w.cross(ob)).sub(a.v.add(a.w.cross(oa)))
+        let v1 = v.dot(t1) - physics.load(cs[i].belt1)
+        let v2 = v.dot(t2) - physics.load(cs[i].belt2)
+        let old1 = physics.load(cs[i].friction1)
+        let old2 = physics.load(cs[i].friction2)
+        let m12 = physics.load(cs[i].m12)
+        let new1 = old1 - (physics.load(cs[i].m11) * v1 + m12 * v2)
+        let new2 = old2 - (m12 * v1 + physics.load(cs[i].m22) * v2)
+        let k = shortened(new1 * new1 + new2 * new2, friction * sum)
+        new1 = new1 * k
+        new2 = new2 * k
+        cs[i].friction1 = physics.store(new1)
+        cs[i].friction2 = physics.store(new2)
+        let p = t1.scale(new1 - old1).add(t2.scale(new2 - old2))
+        a.v = a.v.minus(p, ma)
+        a.w = a.w.sub(cs[i].ia.apply(oa.cross(p)))
+        b.v = b.v.plus(p, mb)
+        b.w = b.w.add(cs[i].ib.apply(ob.cross(p)))
+        keep_speeds(mut st, cs[i].a, a)
+        keep_speeds(mut st, cs[i].b, b)
+    }
+}
+
+/// Lets bodies bounce, with no more impulse than their collision gave times the restitution, so
+/// that no energy appears. As in Box2D.
+fn bounce(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32, threshold: f32) {
+    let zero = physics.wide(0.0)
+    let rate = physics.wide(inv_h)
+    for i in 0..cs.len() {
+        if !cs[i].has_bounce { continue }
+        let n = vecs(cs[i].nx, cs[i].ny, cs[i].nz)
+        let at_a = places(st, cs[i].a, n)
+        let at_b = places(st, cs[i].b, n)
+        let apart = at_b.dp.sub(at_a.dp).dot(n)
+        let a = speeds(st, cs[i].a)
+        let b = speeds(st, cs[i].b)
+        let ma = n.scale(physics.load(cs[i].ma))
+        let mb = n.scale(physics.load(cs[i].mb))
+        let e = physics.load(cs[i].restitution)
+        for j in 0..cs[i].n {
+            let speed = physics.load(cs[i].p[j].speed)
+            let bounced = physics.load(cs[i].p[j].bounce)
+            let total = physics.load(cs[i].p[j].total)
+            let pressed = total - bounced
+            // Only points that came in fast and did press.
+            let is_armed = (e > zero) & (speed < physics.wide(-threshold)) & (pressed > zero)
+            let aim = std.simd.f32x8.select(is_armed, e * speed, gap_now(cs[i].p[j], apart, at_a.n, at_b.n).max(zero) * rate)
+            let na = vecs(cs[i].p[j].ax, cs[i].p[j].ay, cs[i].p[j].az).cross(n)
+            let nb = vecs(cs[i].p[j].bx, cs[i].p[j].by, cs[i].p[j].bz).cross(n)
+            let vn = b.v.sub(a.v).dot(n) + (b.w.dot(nb) - a.w.dot(na))
+            let mass = physics.load(cs[i].p[j].mass)
+            let old = physics.load(cs[i].p[j].normal)
+            let d = (old - mass * (vn + aim)).max(zero) - old
+            let stop = (zero - mass * vn).max(zero).min(d.max(zero))
+            let allowed = (e * (pressed + stop) - bounced).max(zero)
+            d = std.simd.f32x8.select(is_armed, d.min(stop + allowed), d)
+            d = physics.where_above(e, d, zero)
+            cs[i].p[j].normal = physics.store(old + d)
+            cs[i].p[j].total = physics.store(total + d)
+            cs[i].p[j].bounce = physics.store(physics.where_above(e, bounced + d - stop, bounced))
+            a.v = a.v.minus(ma, d)
+            a.w = a.w.sub(cs[i].ia.apply(na.scale(d)))
+            b.v = b.v.plus(mb, d)
+            b.w = b.w.add(cs[i].ib.apply(nb.scale(d)))
+        }
+        keep_speeds(mut st, cs[i].a, a)
+        keep_speeds(mut st, cs[i].b, b)
+    }
+}

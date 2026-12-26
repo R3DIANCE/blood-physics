@@ -1,0 +1,767 @@
+namespace physics3
+
+const WARM: u64 = 1200
+const TICK: f32 = 1.0 / 60.0
+
+fn put(mut w: World, kind: physics.Kind, x: f32, y: f32, z: f32) -> physics.BodyId {
+    (try w.add_body(BodyDef { kind: kind, pose: Pose { p: vec(x, y, z) } })).ok() ?? physics.BodyId.NONE
+}
+fn add(mut w: World, b: physics.BodyId, s: Shape, d: ShapeDef) -> physics.ShapeId { (try w.add_shape(b, s, d)).ok() ?? physics.ShapeId.NONE }
+fn view(w: World, b: physics.BodyId) -> BodyView {
+    match w.body(b) {
+        .Some(v) => v
+        .None => BodyView {
+            kind: .Static, pose: Pose {}, center: math.Vec3.ZERO, velocity: math.Vec3.ZERO, spin: math.Vec3.ZERO, mass: 0.0,
+            inertia: Inertia {}, is_awake: false, tag: 0,
+        }
+    }
+}
+fn joined(mut w: World, d: JointDef) -> physics.JointId { (try w.add_joint(d)).ok() ?? physics.JointId.NONE }
+/// Ground whose top is at 0.
+fn ground(mut w: World, d: ShapeDef) -> physics.ShapeId {
+    let g = put(mut w, .Static, 0.0, -1.0, 0.0)
+    add(mut w, g, box(100.0, 1.0, 100.0), d)
+}
+fn run(mut w: World, steps: u64) {
+    for _ in 0..steps {
+        assert w.step(TICK)
+        w.check()
+    }
+}
+
+/// The first body that is not where or how a body can be.
+fn World.flaw(w: World) -> str {
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if w.body_slots.is_used(i.to_u32()) && !(is_sane(b.pose.p) && is_sane(b.v) && is_sane(b.w)) {
+            return "body ${i} step ${w.count} at ${b.pose.p.x} ${b.pose.p.y} v ${b.v.x} ${b.v.y} w ${b.w.x} ${b.w.y} ${b.w.z} mass ${b.inv.mass} joints ${w.net.nodes[i].joints} contacts ${w.net.nodes[i].contacts}"
+        }
+    }
+    ""
+}
+
+/// Everything that must hold between steps.
+fn World.check(w: World) {
+    w.net.check()
+    let leaves: u64 = 0
+    for t in 0..3u64 { leaves += w.trees[t].check() }
+    assert leaves == w.shape_slots.live()
+    assert w.pairs.len() == w.contact_slots.live()
+    for i in 0..w.bodies.len() {
+        if !w.body_slots.is_used(i.to_u32()) { continue }
+        let b = w.bodies[i]
+        assert is_sane(b.pose.p) && is_sane(b.v) && is_sane(b.w)
+        assert near(b.pose.q.length_sq(), 1.0, 1.0e-4)
+        assert near(norm(b.pose.apply(b.local).sub(b.center)), 0.0, 1.0e-3 + 1.0e-6 * norm(b.center))
+        let s = w.body_rows[i].first
+        while s != physics.NONE {
+            assert w.shapes[s].body == i && w.shape_slots.is_used(s)
+            assert physics.Bounds.contains<Aabb>(w.boxes[s], w.bounds_of(w.shapes[s], b.pose))
+            s = w.shapes[s].next
+        }
+    }
+    for e in 0..w.contacts.len() {
+        if !w.contact_slots.is_used(e.to_u32()) { continue }
+        let c = w.contacts[e]
+        assert w.pairs.find(physics.Pairs.key(c.shape_a, c.shape_b)) == e
+        assert w.net.contacts[e].a == w.shapes[c.shape_a].body && w.net.contacts[e].b == w.shapes[c.shape_b].body
+    }
+}
+
+test "a falling body follows the parabola" {
+    let w = World.new(WorldDef {})
+    let b = put(mut w, .Dynamic, 0.0, 100.0, 0.0)
+    let _ = add(mut w, b, sphere(0.5), ShapeDef {})
+    assert w.set_velocity(b, vec(3.0, 0.0, -1.0), math.Vec3.ZERO)
+    for _ in 0..120u64 { let _ = w.step(TICK) }
+    let v = view(w, b)
+    // Semi-implicit steps fall g t h / 2 further than the parabola.
+    assert near(v.pose.p.y, 100.0 - 5.0 * 4.0 - 10.0 * 2.0 * TICK / 8.0, 0.01)
+    assert near(v.pose.p.x, 6.0, 1.0e-3) && near(v.pose.p.z, -2.0, 1.0e-3)
+    assert near(v.velocity.y, -20.0, 1.0e-3)
+}
+
+test "a box comes to rest on the ground, sleeps and wakes" {
+    let w = World.new(WorldDef {})
+    let _ = ground(mut w, ShapeDef {})
+    let b = put(mut w, .Dynamic, 0.0, 1.0, 0.0)
+    let _ = add(mut w, b, box(0.5, 0.5, 0.5), ShapeDef {})
+    let slept: u64 = 0
+    for _ in 0..180u64 {
+        run(mut w, 1)
+        slept += w.events.fell_asleep.len()
+    }
+    let v = view(w, b)
+    assert near(v.pose.p.y, 0.5, 0.01) && near(v.pose.p.x, 0.0, 0.005) && near(v.pose.p.z, 0.0, 0.005)
+    assert !v.is_awake && slept == 1 && w.counts().awake_bodies == 0
+    assert w.add_impulse(b, vec(0.0, 5.0, 0.0), math.Vec3.ZERO)
+    assert view(w, b).is_awake
+    run(mut w, 5)
+    assert view(w, b).pose.p.y > 0.6
+}
+
+test "towers and a pyramid stand" {
+    let w = World.new(WorldDef { can_sleep: false })
+    let _ = ground(mut w, ShapeDef {})
+    let top = physics.BodyId.NONE
+    for row in 0..6u64 {
+        for i in 0..6 - row {
+            for j in 0..6 - row {
+                let off = (5 - row).to_f32() * 0.5
+                top = put(mut w, .Dynamic, (i.to_f32() - off) * 1.05, 0.5 + row.to_f32(), (j.to_f32() - off) * 1.05)
+                let _ = add(mut w, top, box(0.5, 0.5, 0.5), ShapeDef {})
+            }
+        }
+    }
+    let tower = physics.BodyId.NONE
+    for i in 0..10u64 {
+        tower = put(mut w, .Dynamic, 10.0, 0.5 + i.to_f32(), 0.0)
+        let _ = add(mut w, tower, box(0.5, 0.5, 0.5), ShapeDef {})
+    }
+    run(mut w, 300)
+    let v = view(w, top)
+    assert near(v.pose.p.x, 0.0, 0.05) && near(v.pose.p.y, 5.5, 0.06) && near(v.pose.p.z, 0.0, 0.05)
+    let t = view(w, tower)
+    assert near(t.pose.p.x, 10.0, 0.05) && near(t.pose.p.y, 9.5, 0.1) && near(t.pose.p.z, 0.0, 0.05)
+}
+
+test "a slope holds a box below the friction angle and not above" {
+    for k in 0..4u64 {
+        // The friction angle of 0.5 is 0.4636. Two slopes are turned, so that friction acts askew.
+        let angle = if k % 2 == 0 { 0.42f32 } else { 0.50 }
+        let w = World.new(WorldDef { can_sleep: false })
+        let q = turn(vec(0.0, 1.0, 0.0), if k < 2 { 0.0 } else { 0.6 }).mul(turn(vec(0.0, 0.0, 1.0), angle))
+        let g = (try w.add_body(BodyDef { kind: .Static, pose: Pose { q: q } })).ok() ?? physics.BodyId.NONE
+        let s = ShapeDef { surface: physics.Surface { friction: 0.5 } }
+        let _ = add(mut w, g, box(50.0, 1.0, 50.0), s)
+        let b = (try w.add_body(BodyDef { pose: Pose { p: rotate(q, vec(0.0, 1.5, 0.0)), q: q } })).ok() ?? physics.BodyId.NONE
+        let _ = add(mut w, b, box(0.5, 0.5, 0.5), s)
+        run(mut w, 120)
+        let way = unrotate(q, view(w, b).pose.p)
+        assert near(way.z, 0.0, 0.05)
+        if k % 2 == 0 {
+            assert near(way.x, 0.0, 0.02)
+        } else {
+            // a = g (sin - mu cos), over two seconds.
+            let (c, sn) = physics.cos_sin(angle)
+            assert near(way.x, -0.5 * 10.0 * (sn - 0.5 * c) * 4.0, 0.1)
+        }
+    }
+}
+
+test "a spinning top on a surface is slowed by friction" {
+    let w = World.new(WorldDef { can_sleep: false })
+    let _ = ground(mut w, ShapeDef {})
+    let b = put(mut w, .Dynamic, 0.0, 0.25, 0.0)
+    let _ = add(mut w, b, box(0.5, 0.25, 0.5), ShapeDef { surface: physics.Surface { friction: 0.6 } })
+    assert w.set_velocity(b, math.Vec3.ZERO, vec(0.0, 6.0, 0.0))
+    let last: f32 = 6.0
+    for _ in 0..30u64 {
+        run(mut w, 1)
+        let now = view(w, b).spin.y
+        assert now <= last + 1.0e-3 && now > -0.01
+        last = now
+    }
+    assert last < 1.0
+    run(mut w, 60)
+    assert near(norm(view(w, b).spin), 0.0, 0.01) && near(norm(view(w, b).pose.p.sub(vec(0.0, 0.25, 0.0))), 0.0, 0.03)
+}
+
+test "momentum is kept in a collision and energy does not grow" {
+    let w = World.new(WorldDef { gravity: math.Vec3.ZERO, can_sleep: false })
+    let bodies: Vec<physics.BodyId> = []
+    let d = Dice { state: 5 }
+    let sum = math.Vec3.ZERO
+    for i in 0..60u64 {
+        let b = put(mut w, .Dynamic, (i % 4).to_f32() * 1.5, (i / 4 % 4).to_f32() * 1.5, (i / 16).to_f32() * 1.5)
+        let shape = match i % 3 { 0 => sphere(0.5), 1 => box(0.4, 0.3, 0.5), _ => capsule(vec(-0.2, 0.0, 0.0), vec(0.2, 0.0, 0.0), 0.3) }
+        let _ = add(mut w, b, shape, ShapeDef { surface: physics.Surface { friction: 0.3, restitution: (i % 3).to_f32() * 0.5 } })
+        let v = d.spot(4.0)
+        assert w.set_velocity(b, v, math.Vec3.ZERO)
+        sum = along(sum, view(w, b).mass, v)
+        bodies.push(b)
+    }
+    let before: f32 = 1.0e9
+    for step in 0..240u64 {
+        run(mut w, 1)
+        let now = math.Vec3.ZERO
+        let energy: f32 = 0.0
+        for b in bodies {
+            let v = view(w, b)
+            now = along(now, v.mass, v.velocity)
+            let l = unrotate(v.pose.q, v.spin)
+            energy += 0.5 * v.mass * v.velocity.length_sq() + 0.5 * l.dot(v.inertia.apply(l))
+        }
+        assert norm(now.sub(sum)) < 0.01
+        // Pushing overlaps apart may add a little.
+        assert energy < before * 1.02 + 0.01
+        before = physics.least(before, energy)
+    }
+}
+
+test "a free body tumbles without gaining energy, and keeps its angular momentum" {
+    // Turning about the middle axis is unstable: the body flips over again and again.
+    let w = World.new(WorldDef { gravity: math.Vec3.ZERO, can_sleep: false })
+    let b = put(mut w, .Dynamic, 0.0, 0.0, 0.0)
+    let _ = add(mut w, b, box(0.5, 0.1, 0.25), ShapeDef {})
+    assert w.set_velocity(b, math.Vec3.ZERO, vec(0.01, 0.0, 8.0))
+    let v = view(w, b)
+    let l0 = v.inertia.apply(v.spin)
+    let e0 = 0.5 * v.spin.dot(l0)
+    let flips: u64 = 0
+    let side: f32 = 1.0
+    for _ in 0..600u64 {
+        run(mut w, 1)
+        v = view(w, b)
+        let s = unrotate(v.pose.q, v.spin)
+        let l = v.inertia.apply(s)
+        let e = 0.5 * s.dot(l)
+        assert e < 1.03 * e0 && e > 0.7 * e0
+        assert near(norm(l), norm(l0), 0.15 * norm(l0))
+        if s.z * side < -4.0 {
+            side = -side
+            flips += 1
+        }
+    }
+    assert flips >= 2
+}
+
+test "a ball bounces to the height its restitution gives" {
+    let w = World.new(WorldDef {})
+    let _ = ground(mut w, ShapeDef {})
+    let b = put(mut w, .Dynamic, 0.0, 5.5, 0.0)
+    let _ = add(mut w, b, sphere(0.5), ShapeDef { surface: physics.Surface { restitution: 0.8 }, hit_events: true })
+    let top: f32 = 0.0
+    let hits: u64 = 0
+    for _ in 0..140u64 {
+        run(mut w, 1)
+        hits += w.events.hits.len()
+        for h in w.events.hits { assert near(h.speed, 10.0, 0.4) && near(h.normal.y.abs(), 1.0, 1.0e-3) }
+        if hits > 0 { top = physics.most(top, view(w, b).pose.p.y) }
+    }
+    assert hits == 1
+    assert near(top - 0.5, 5.0 * 0.64, 0.25)
+}
+
+test "rolling resistance stops a ball and a belt carries a box" {
+    let w = World.new(WorldDef { can_sleep: false })
+    let _ = ground(mut w, ShapeDef {})
+    let ways: [f32; 2] = [0.0; 2]
+    for k in 0..2u64 {
+        let b = put(mut w, .Dynamic, 0.0, 0.5, k.to_f32() * 5.0)
+        let _ = add(mut w, b, sphere(0.5), ShapeDef { surface: physics.Surface { rolling_resistance: if k == 0 { 0.0 } else { 0.1 } } })
+        // Rolling, not sliding.
+        assert w.set_velocity(b, vec(5.0, 0.0, 0.0), vec(0.0, 0.0, -10.0))
+    }
+    let g = put(mut w, .Static, 0.0, 0.5, 20.0)
+    let _ = add(mut w, g, box(20.0, 0.5, 1.0), ShapeDef { belt: vec(2.0, 0.0, 0.0) })
+    let crate = put(mut w, .Dynamic, 0.0, 1.5, 20.0)
+    let _ = add(mut w, crate, box(0.5, 0.5, 0.5), ShapeDef {})
+    run(mut w, 180)
+    for id in [physics.BodyId.of(w.body_slots, 1), physics.BodyId.of(w.body_slots, 2)] {
+        let v = view(w, id)
+        if v.pose.p.z < 2.0 { ways[0] = v.pose.p.x } else { ways[1] = v.pose.p.x }
+    }
+    assert near(ways[0], 15.0, 0.3) && ways[1] < 12.0
+    assert near(view(w, crate).velocity.x, 2.0, 0.05)
+}
+
+test "fast bodies do not pass through a thin wall" {
+    let w = World.new(WorldDef { gravity: math.Vec3.ZERO })
+    let wall = put(mut w, .Static, 0.0, 0.0, 0.0)
+    let _ = add(mut w, wall, box(0.01, 200.0, 20.0), ShapeDef {})
+    let bodies: Vec<physics.BodyId> = []
+    let d = Dice { state: 11 }
+    for i in 0..60u64 {
+        let b = put(mut w, .Dynamic, -20.0 - d.in(0.0, 5.0), i.to_f32() * 3.0 - 90.0, 0.0)
+        let shape = match i % 3 { 0 => sphere(0.1), 1 => box(0.1, 0.2, 0.05), _ => capsule(vec(-0.1, 0.0, 0.0), vec(0.1, 0.0, 0.0), 0.05) }
+        let _ = add(mut w, b, shape, ShapeDef {})
+        assert w.set_velocity(b, vec(d.in(100.0, 390.0), 0.0, 0.0), d.spot(20.0))
+        bodies.push(b)
+    }
+    run(mut w, 120)
+    for b in bodies { assert view(w, b).pose.p.x < 0.1 }
+    // Without the sweep they do, so the test means something.
+    let x = World.new(WorldDef { gravity: math.Vec3.ZERO, continuous: false })
+    let wall2 = put(mut x, .Static, 0.0, 0.0, 0.0)
+    let _ = add(mut x, wall2, box(0.01, 200.0, 20.0), ShapeDef {})
+    let b = put(mut x, .Dynamic, -20.0, 0.0, 0.0)
+    let _ = add(mut x, b, sphere(0.1), ShapeDef {})
+    assert x.set_velocity(b, vec(350.0, 0.0, 0.0), math.Vec3.ZERO)
+    run(mut x, 60)
+    assert view(x, b).pose.p.x > 1.0
+}
+
+test "a bullet stops at a moving body" {
+    for is_bullet in [true, false] {
+        let w = World.new(WorldDef { gravity: math.Vec3.ZERO })
+        let target = put(mut w, .Dynamic, 0.0, 0.0, 0.0)
+        let _ = add(mut w, target, box(0.05, 2.0, 2.0), ShapeDef { density: 100.0 })
+        let b = (try w.add_body(BodyDef { pose: Pose { p: vec(-11.0, 0.3, 0.1) }, velocity: vec(300.0, 0.0, 0.0), is_bullet: is_bullet })).ok() ?? physics.BodyId.NONE
+        let _ = add(mut w, b, sphere(0.1), ShapeDef {})
+        run(mut w, 30)
+        assert (view(w, b).pose.p.x < view(w, target).pose.p.x) == is_bullet
+    }
+}
+
+test "contacts and sensors report each begin and end once" {
+    let w = World.new(WorldDef {})
+    let g = ground(mut w, ShapeDef {})
+    let gate = put(mut w, .Static, 0.0, 3.0, 0.0)
+    let eye = add(mut w, gate, box(1.0, 0.5, 1.0), ShapeDef { is_sensor: true })
+    let b = put(mut w, .Dynamic, 0.0, 6.0, 0.0)
+    let ball = add(mut w, b, sphere(0.25), ShapeDef {})
+    let seen: u64 = 0
+    let left: u64 = 0
+    let begins: u64 = 0
+    let ends: u64 = 0
+    for _ in 0..240u64 {
+        run(mut w, 1)
+        for e in w.events.sensor_begins {
+            assert e.a == eye && e.b == ball
+            seen += 1
+        }
+        for e in w.events.sensor_ends {
+            assert e.a == eye && e.b == ball
+            left += 1
+        }
+        for e in w.events.begins {
+            assert (e.a == g && e.b == ball) || (e.a == ball && e.b == g)
+            begins += 1
+        }
+        ends += w.events.ends.len()
+    }
+    assert seen == 1 && left == 1 && begins == 1 && ends == 0
+    assert w.remove_body(b)
+    run(mut w, 1)
+    assert w.events.ends.len() == 1
+    run(mut w, 1)
+    assert w.events.ends.len() == 0
+}
+
+test "a pendulum keeps its period and its length" {
+    for kind in [JointKind.Ball, .Hinge] {
+        let w = World.new(WorldDef { can_sleep: false, substeps: 8 })
+        let pin = put(mut w, .Static, 0.0, 0.0, 0.0)
+        let (c, s) = physics.cos_sin(0.1)
+        let b = put(mut w, .Dynamic, 2.0 * s, -2.0 * c, 0.0)
+        let _ = add(mut w, b, sphere(0.1), ShapeDef {})
+        let j = joined(mut w, JointDef { kind: kind, ..w.joint_at(pin, b, Pose {}) })
+        // T = 2 pi sqrt((L^2 + 2/5 r^2) / (g L)), a little more for the width of the swing.
+        let period = 6.2831853 * ((4.0f32 + 0.004) / 20.0).sqrt() * 1.0006
+        let crossings: u64 = 0
+        let last = view(w, b).pose.p.x
+        let first: f32 = 0.0
+        let time: f32 = 0.0
+        let end: f32 = 0.0
+        for _ in 0..1200u64 {
+            run(mut w, 1)
+            time += TICK
+            let x = view(w, b).pose.p.x
+            if last > 0.0 && x <= 0.0 {
+                let at = time - TICK * x / (x - last)
+                if crossings == 0 { first = at } else { end = at }
+                crossings += 1
+            }
+            last = x
+            if w.joint(j) is .Some(v) { assert v.error < 0.002 }
+        }
+        assert near((end - first) / (crossings - 1).to_f32(), period, 0.01 * period)
+    }
+}
+
+test "joints hold, limit and drive" {
+    let w = World.new(WorldDef { can_sleep: false })
+    let pin = put(mut w, .Static, 0.0, 0.0, 0.0)
+    // A hinge with limits falls to its lower end.
+    let door = put(mut w, .Dynamic, 1.0, 0.0, 0.0)
+    let _ = add(mut w, door, box(1.0, 0.1, 0.5), ShapeDef {})
+    let hinge = joined(mut w, JointDef { limits: .Some(Limits { low: -0.5, high: 0.5 }), ..w.joint_at(pin, door, Pose {}) })
+    // A motor turns a wheel.
+    let wheel = put(mut w, .Dynamic, 10.0, 0.0, 0.0)
+    let _ = add(mut w, wheel, sphere(1.0), ShapeDef {})
+    let motor = joined(mut w, JointDef { motor: .Some(Motor { speed: 3.0, max: 1000.0 }), ..w.joint_at(pin, wheel, Pose { p: vec(10.0, 0.0, 0.0) }) })
+    // A slider goes up against gravity until its limit.
+    let lift = put(mut w, .Dynamic, 20.0, 0.0, 0.0)
+    let _ = add(mut w, lift, box(0.5, 0.5, 0.5), ShapeDef {})
+    let slider = joined(mut w, JointDef {
+        kind: .Slider, limits: .Some(Limits { low: 0.0, high: 2.0 }), motor: .Some(Motor { speed: 1.0, max: 500.0 }),
+        ..w.joint_at(pin, lift, Pose { p: vec(20.0, 0.0, 0.0), q: facing_x(vec(0.0, 1.0, 0.0)) })
+    })
+    // A rope, a rod and a spring.
+    let ball = put(mut w, .Dynamic, 30.0, -1.0, 0.0)
+    let _ = add(mut w, ball, sphere(0.2), ShapeDef {})
+    let rope = joined(mut w, JointDef { kind: .Distance, a: pin, b: ball, at_a: Pose { p: vec(30.0, 0.0, 0.0) }, limits: .Some(Limits { low: 0.0, high: 3.0 }) })
+    let bob = put(mut w, .Dynamic, 42.0, 0.0, 0.0)
+    let _ = add(mut w, bob, sphere(0.2), ShapeDef {})
+    let rod = joined(mut w, JointDef { kind: .Distance, a: pin, b: bob, at_a: Pose { p: vec(40.0, 0.0, 0.0) }, length: 2.0 })
+    let weight = put(mut w, .Dynamic, 50.0, -1.0, 0.0)
+    let _ = add(mut w, weight, box(0.5, 0.5, 0.5), ShapeDef {})
+    let spring = joined(mut w, JointDef {
+        kind: .Distance, a: pin, b: weight, at_a: Pose { p: vec(50.0, 0.0, 0.0) }, length: 1.0, spring: .Some(Spring { hertz: 1.0, damping: 1.0 }),
+    })
+    // A weld holds a beam out.
+    let beam = put(mut w, .Dynamic, 61.0, 0.0, 0.0)
+    let _ = add(mut w, beam, box(1.0, 0.1, 0.5), ShapeDef {})
+    let weld = joined(mut w, JointDef { kind: .Weld, ..w.joint_at(pin, beam, Pose { p: vec(60.0, 0.0, 0.0) }) })
+    // A motor joint carries a box along.
+    let cart = put(mut w, .Dynamic, 70.0, 0.0, 0.0)
+    let _ = add(mut w, cart, box(0.5, 0.5, 0.5), ShapeDef {})
+    let carry = joined(mut w, JointDef { kind: .Motor, velocity: vec(1.0, 0.0, 0.5), max_force: 100.0, max_torque: 100.0, ..w.joint_at(pin, cart, Pose { p: vec(70.0, 0.0, 0.0) }) })
+    run(mut w, 300)
+    let all = [hinge, motor, slider, rope, rod, spring, weld]
+    // The weight hangs where hertz^2 (2 pi)^2 x = g.
+    let places = [-0.5f32, 9.9, 2.0, 3.0, 2.0, 1.2533, 0.0]
+    for i in 0..7u64 {
+        if w.joint(all[i]) is .Some(v) {
+            assert v.error < 0.01
+            if i != 1 { assert near(v.place, places[i], 0.02) }
+        } else {
+            assert false
+        }
+    }
+    assert near(view(w, wheel).spin.z, 3.0, 0.01)
+    assert near(view(w, cart).pose.p.x, 75.0, 0.1) && near(view(w, cart).pose.p.y, 0.0, 0.05) && near(view(w, cart).pose.p.z, 2.5, 0.1)
+    // The weld carries the beam: its weight, and the weight times the arm.
+    if w.joint(weld) is .Some(v) { assert near(v.force.y, 4.0, 0.1) && near(v.torque.z, 4.0, 0.2) }
+    assert w.remove_joint(hinge) && !w.remove_joint(hinge)
+    run(mut w, 60)
+    assert view(w, door).pose.p.y < -3.0
+    if w.joint(carry) is .None { assert false }
+}
+
+test "a ball joint keeps to its cone and its twist" {
+    let d = Dice { state: 77 }
+    for k in 0..12u64 {
+        let w = World.new(WorldDef { can_sleep: false })
+        let q = d.quat()
+        let pin = (try w.add_body(BodyDef { kind: .Static, pose: Pose { q: d.quat() } })).ok() ?? physics.BodyId.NONE
+        let arm = (try w.add_body(BodyDef { pose: Pose { p: rotate(q, vec(0.0, 0.0, 1.0)), q: q } })).ok() ?? physics.BodyId.NONE
+        let _ = add(mut w, arm, box(0.2, 0.3, 1.0), ShapeDef {})
+        let j = joined(mut w, JointDef { kind: .Ball, cone: .Some(0.6), limits: .Some(Limits { low: -0.3, high: 0.4 }), ..w.joint_at(pin, arm, Pose { q: q }) })
+        let widest: f32 = 0.0
+        let twist: f32 = 0.0
+        for step in 0..360u64 {
+            // Pushed about hard, now one way, now the other.
+            if step < 240 { assert w.add_force(arm, math.Vec3.ZERO, rotate(q, vec(if step % 80 < 40 { 6.0 } else { -6.0 }, 2.0, if step % 120 < 60 { 3.0 } else { -3.0 }))) }
+            run(mut w, 1)
+            if w.joint(j) is .Some(v) {
+                assert v.error < 0.01
+                widest = physics.most(widest, v.swing)
+                twist = physics.most(twist, physics.most(v.place - 0.4, -0.3 - v.place))
+            }
+        }
+        assert widest < 0.6 + 0.04 && twist < 0.04 && (widest > 0.55 || k > 0)
+    }
+}
+
+test "a hinge holds its axis under load, all the way round" {
+    let w = World.new(WorldDef { can_sleep: false })
+    let axis = unit(vec(1.0, 2.0, 0.5))
+    let at = Pose { q: facing_z(axis) }
+    let pin = put(mut w, .Static, 0.0, 0.0, 0.0)
+    let arm = (try w.add_body(BodyDef { pose: Pose { p: across(axis).scale(1.0), q: facing_x(across(axis)) } })).ok() ?? physics.BodyId.NONE
+    let _ = add(mut w, arm, box(1.0, 0.2, 0.3), ShapeDef {})
+    let j = joined(mut w, JointDef { motor: .Some(Motor { speed: 4.0, max: 500.0 }), ..w.joint_at(pin, arm, at) })
+    let around: f32 = 0.0
+    let last: f32 = 0.0
+    for _ in 0..600u64 {
+        run(mut w, 1)
+        if w.joint(j) is .Some(v) {
+            assert v.error < 0.01 && v.swing < 0.01
+            around += physics.unwind(v.place - last)
+            last = v.place
+        }
+    }
+    assert near(around, 40.0, 0.5)
+}
+
+test "a spring in a ball joint brings the body back" {
+    let w = World.new(WorldDef { can_sleep: false, gravity: math.Vec3.ZERO })
+    let pin = put(mut w, .Static, 0.0, 0.0, 0.0)
+    let arm = put(mut w, .Dynamic, 0.0, 0.0, 1.0)
+    let _ = add(mut w, arm, box(0.2, 0.3, 1.0), ShapeDef {})
+    let j = joined(mut w, JointDef { kind: .Ball, spring: .Some(Spring { hertz: 2.0, damping: 1.0 }), ..w.joint_at(pin, arm, Pose {}) })
+    assert w.set_velocity(arm, vec(0.0, 3.0, 0.0), vec(-3.0, 0.0, 2.0))
+    run(mut w, 10)
+    let far: f32 = 0.0
+    if w.joint(j) is .Some(v) { far = v.swing }
+    run(mut w, 200)
+    if w.joint(j) is .Some(v) { assert far > 0.1 && v.swing < 0.01 && v.place.abs() < 0.01 }
+}
+
+test "equal boxes share their data and hulls live as long as they are used" {
+    let w = World.new(WorldDef {})
+    let bodies: Vec<physics.BodyId> = []
+    for i in 0..50u64 {
+        let b = put(mut w, .Dynamic, i.to_f32() * 3.0, 0.0, 0.0)
+        let _ = add(mut w, b, box(0.5, 0.6, 0.7), ShapeDef {})
+        bodies.push(b)
+    }
+    assert w.solid_slots.live() == 1
+    let d = Dice { state: 9 }
+    let id = (try w.add_hull(some_hull(mut d, 1.0))).ok() ?? HullId.NONE
+    let s = add(mut w, bodies[0], .Hull(id), ShapeDef {})
+    assert w.solid_slots.live() == 2 && w.remove_hull(id) && !w.remove_hull(id)
+    // Its handle is gone, but the shape keeps it.
+    assert (try w.add_shape(bodies[1], .Hull(id), ShapeDef {})).is_err()
+    run(mut w, 5)
+    assert w.remove_shape(s) && w.solid_slots.live() == 1
+    for b in bodies { assert w.remove_body(b) }
+    assert w.solid_slots.live() == 0 && w.boxes_by_size.len() == 0
+}
+
+fn some_kind(k: u64) -> physics.Kind {
+    match k {
+        0 => .Static
+        1 => .Kinematic
+        _ => .Dynamic
+    }
+}
+fn some_joint(k: u64) -> JointKind {
+    match k {
+        0 => .Hinge
+        1 => .Distance
+        2 => .Slider
+        3 => .Weld
+        4 => .Ball
+        _ => .Motor
+    }
+}
+
+/// A random world and random calls, driven by one seed. Returns the fingerprint.
+fn storm(seed: u64, steps: u64, checked: bool) -> (u64, str) {
+    let d = Dice { state: seed }
+    let w = World.new(WorldDef {})
+    let _ = ground(mut w, ShapeDef {})
+    let bodies: Vec<physics.BodyId> = []
+    let shapes: Vec<physics.ShapeId> = []
+    let joints: Vec<physics.JointId> = []
+    let hulls: Vec<HullId> = []
+    for _ in 0..5u64 { hulls.push((try w.add_hull(some_hull(mut d, 0.8))).ok() ?? HullId.NONE) }
+    let print: u64 = 0
+    for step in 0..steps {
+        for _ in 0..d.below(4) {
+            match d.below(16) {
+                0 | 1 | 2 | 3 => {
+                    if bodies.len() < 100 {
+                        let kind = some_kind(d.below(12))
+                        let b = (try w.add_body(BodyDef { kind: kind, pose: Pose { p: vec(d.in(-5.0, 5.0), d.in(0.0, 15.0), d.in(-5.0, 5.0)), q: d.quat() }, is_bullet: d.below(8) == 0 })).ok() ?? physics.BodyId.NONE
+                        for _ in 0..1 + d.below(3) {
+                            let s = match d.below(4) {
+                                0 => sphere(d.in(0.1, 0.7))
+                                1 => capsule(d.spot(0.5), d.spot(0.5).add(vec(0.0, 1.2, 0.0)), d.in(0.1, 0.3))
+                                2 => box(d.in(0.1, 0.8), d.in(0.1, 0.8), d.in(0.1, 0.8))
+                                _ => Shape.Hull(hulls[d.below(5)])
+                            }
+                            let def = ShapeDef { is_sensor: d.below(10) == 0, surface: physics.Surface { restitution: d.in(0.0, 1.0), rolling_resistance: d.in(0.0, 0.2) }, filter: physics.Filter { group: d.below(3).to_i32() - 1 } }
+                            shapes.push(add(mut w, b, s, def))
+                        }
+                        bodies.push(b)
+                    }
+                }
+                4 | 5 => {
+                    if bodies.len() > 0 {
+                        let k = d.below(bodies.len())
+                        let _ = w.remove_body(bodies[k])
+                        assert !w.has_body(bodies[k]) && !w.set_velocity(bodies[k], vec(1.0, 1.0, 1.0), math.Vec3.ZERO)
+                        if d.below(2) == 0 {
+                            bodies.swap(k, bodies.len() - 1)
+                            bodies.truncate(bodies.len() - 1)
+                        }
+                    }
+                }
+                6 | 7 => {
+                    if bodies.len() > 1 && joints.len() < 60 {
+                        let a = bodies[d.below(bodies.len())]
+                        let b = bodies[d.below(bodies.len())]
+                        let kind = some_joint(d.below(6))
+                        let limits: Option<Limits> = if d.below(2) == 0 { .None } else { .Some(Limits { low: -0.5, high: 0.5 }) }
+                        let spring: Option<Spring> = if d.below(2) == 0 { .None } else { .Some(Spring { hertz: d.in(0.0, 10.0) }) }
+                        let motor: Option<Motor> = if d.below(2) == 0 { .None } else { .Some(Motor { speed: d.in(-5.0, 5.0), max: d.in(0.0, 50.0) }) }
+                        let cone: Option<f32> = if d.below(2) == 0 { .None } else { .Some(d.in(0.0, 3.0)) }
+                        let at = if w.body(a) is .Some(v) { v.pose } else { Pose {} }
+                        let def = JointDef {
+                            kind: kind, limits: limits, spring: spring, motor: motor, cone: cone, collide: d.below(2) == 0, max_force: d.in(0.0, 20.0),
+                            max_torque: d.in(0.0, 20.0), spin: d.spot(3.0), ..w.joint_at(a, b, at)
+                        }
+                        joints.push(joined(mut w, def))
+                    }
+                }
+                8 => { if joints.len() > 0 { let _ = w.remove_joint(joints[d.below(joints.len())]) } }
+                9 => { if bodies.len() > 0 { let _ = w.set_pose(bodies[d.below(bodies.len())], Pose { p: vec(d.in(-5.0, 5.0), d.in(0.0, 15.0), d.in(-5.0, 5.0)), q: d.quat() }) } }
+                10 | 11 => { if bodies.len() > 0 { let _ = w.add_impulse(bodies[d.below(bodies.len())], d.spot(5.0), d.spot(1.0)) } }
+                12 => { if shapes.len() > 0 { let _ = w.remove_shape(shapes[d.below(shapes.len())]) } }
+                13 => {
+                    if bodies.len() > 0 {
+                        let kind = some_kind(d.below(3))
+                        let _ = w.set_kind(bodies[d.below(bodies.len())], kind)
+                    }
+                }
+                14 => { if bodies.len() > 0 { let _ = w.set_velocity(bodies[d.below(bodies.len())], d.spot(20.0), d.spot(9.0)) } }
+                _ => { if shapes.len() > 0 { let _ = w.set_filter(shapes[d.below(shapes.len())], physics.Filter { group: d.below(3).to_i32() - 1 }) } }
+            }
+        }
+        if step % 200 > 100 && step % 2 == 0 { continue }
+        assert w.step(TICK)
+        print = print.rotate_left(5) ^ w.fingerprint()
+        let flaw = w.flaw()
+        if flaw != "" { return (print, flaw) }
+        if checked { w.check() }
+    }
+    for b in bodies { let _ = w.remove_body(b) }
+    for h in hulls { assert w.remove_hull(h) }
+    if checked {
+        w.check()
+        let c = w.counts()
+        assert c.bodies == 1 && c.shapes == 1 && c.contacts == 0 && c.joints == 0 && w.solid_slots.live() == 1
+    }
+    (print, "")
+}
+
+test "random worlds stay whole and leave nothing behind" (seed: u64) {
+    let (_, flaw) = storm(seed, 500, true)
+    assert flaw == ""
+}
+
+test "the same calls give the same bits" {
+    let (a, _) = storm(3, 400, false)
+    let (b, _) = storm(3, 400, false)
+    let (c, _) = storm(4, 400, false)
+    assert a == b && a != c
+    // The same on every machine, in every build. Changes when the solver or the scene does.
+    assert a == 11286763399655993169
+}
+
+test "bad numbers are refused and change nothing" {
+    let w = World.new(WorldDef {})
+    let nan = 0.0f32 / 0.0
+    let b = put(mut w, .Dynamic, 0.0, 0.0, 0.0)
+    let _ = add(mut w, b, sphere(0.5), ShapeDef {})
+    let before = w.fingerprint()
+    assert (try w.add_body(BodyDef { pose: Pose { p: vec(nan, 0.0, 0.0) } })).is_err()
+    assert (try w.add_body(BodyDef { pose: Pose { q: math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } } })).is_err()
+    assert (try w.add_shape(b, sphere(0.5), ShapeDef { density: -1.0 })).is_err()
+    assert (try w.add_shape(b, sphere(nan), ShapeDef {})).is_err() && (try w.add_shape(b, box(1.0, 0.0, 1.0), ShapeDef {})).is_err()
+    assert (try w.add_shape(b, .Hull(HullId.NONE), ShapeDef {})).is_err()
+    assert (try w.add_shape(physics.BodyId.NONE, sphere(0.5), ShapeDef {})).is_err()
+    assert (try w.add_joint(JointDef { a: b, b: b })).is_err()
+    assert !w.step(nan) && !w.step(0.0) && !w.step(-1.0)
+    assert !w.set_velocity(b, vec(nan, 0.0, 0.0), math.Vec3.ZERO) && !w.add_force(b, vec(0.0, 1.0 / 0.0, 0.0), math.Vec3.ZERO)
+    assert !w.set_pose(b, Pose { p: vec(0.0, nan, 0.0) })
+    assert w.fingerprint() == before && w.counts().bodies == 1 && w.counts().shapes == 1
+}
+
+test "a warm world allocates nothing" {
+    let w = World.new(WorldDef { can_sleep: false })
+    let _ = ground(mut w, ShapeDef {})
+    for i in 0..60u64 {
+        let b = put(mut w, .Dynamic, (i % 4).to_f32() * 1.1, 0.6 + (i / 16).to_f32() * 1.1, (i / 4 % 4).to_f32() * 1.1)
+        let _ = add(mut w, b, match i % 3 { 0 => sphere(0.5), 1 => box(0.5, 0.5, 0.5), _ => capsule(vec(-0.2, 0.0, 0.0), vec(0.2, 0.0, 0.0), 0.3) }, ShapeDef {})
+    }
+    for _ in 0..WARM { let _ = w.step(TICK) }
+    let before = std.perf.heap_allocs()
+    for _ in 0..120u64 { let _ = w.step(TICK) }
+    assert std.perf.heap_allocs() - before == 0
+}
+
+test "a long life of coming and going needs no more memory" {
+    let w = World.new(WorldDef {})
+    let _ = ground(mut w, ShapeDef {})
+    let ids: Vec<physics.BodyId> = []
+    let warm: u64 = 0
+    let blocks: u64 = 0
+    for k in 0..20000u64 {
+        if k == 10000 {
+            warm = w.bytes()
+            blocks = std.perf.heap_allocs()
+        }
+        if ids.len() < 90 {
+            ids.push(put(mut w, .Dynamic, ((k % 90) % 9).to_f32() - 4.0, 1.0 + ((k % 90) / 9).to_f32() * 0.8, 0.0))
+            let _ = add(mut w, ids[ids.len() - 1], if k % 3 == 0 { sphere(0.3) } else { box(0.3, 0.3, 0.3) }, ShapeDef {})
+        } else {
+            let _ = w.remove_body(ids[k * 7 % 90])
+            ids.swap(k * 7 % 90, 89)
+            ids.truncate(89)
+        }
+        if k % 4 == 0 { let _ = w.step(TICK) }
+    }
+    // A short list may still double once.
+    assert w.bytes() - warm < warm / 50 && std.perf.heap_allocs() - blocks < 8
+}
+
+test "the ground carries the weight of a tower" {
+    let w = World.new(WorldDef { can_sleep: false })
+    let _ = ground(mut w, ShapeDef {})
+    let bodies: Vec<physics.BodyId> = []
+    for i in 0..12u64 {
+        bodies.push(put(mut w, .Dynamic, 0.0, 0.5 + i.to_f32(), 0.0))
+        let _ = add(mut w, bodies[i], box(0.5, 0.5, 0.5), ShapeDef {})
+    }
+    run(mut w, 300)
+    let v = view(w, bodies[11])
+    // Bodies at rest may overlap by up to 5 mm each.
+    assert near(v.pose.p.y, 11.5, 0.06)
+    let list: Vec<ContactView> = []
+    w.contacts_of(bodies[0], mut list)
+    let up: f32 = 0.0
+    for c in list {
+        for i in 0..c.count { up += c.impulses[i] * c.normal.y }
+    }
+    // The ground pushes with the weight of 12 boxes, the next box back with that of 11; the
+    // normals of both point up or both down.
+    assert near(up.abs(), 23.0 * v.mass * 10.0 * TICK / 4.0, v.mass * 0.05)
+}
+
+test "a sleeping box wakes when something moves into it" {
+    let w = World.new(WorldDef {})
+    let _ = ground(mut w, ShapeDef {})
+    let b = put(mut w, .Dynamic, 0.0, 0.5, 0.0)
+    let _ = add(mut w, b, box(0.5, 0.5, 0.5), ShapeDef {})
+    let wall = put(mut w, .Kinematic, 5.0, 1.0, 0.0)
+    let _ = add(mut w, wall, box(0.5, 0.9, 0.5), ShapeDef {})
+    assert w.set_velocity(wall, vec(-1.0, 0.0, 0.0), math.Vec3.ZERO)
+    run(mut w, 180)
+    assert !view(w, b).is_awake
+    run(mut w, 180)
+    // By now the wall is at -1 and pushes the box before it.
+    assert view(w, b).is_awake && near(view(w, b).pose.p.x, -2.0, 0.05)
+}
+
+test "a pile of perfect balls gains no energy" {
+    let w = World.new(WorldDef { can_sleep: false })
+    let d = ShapeDef { surface: physics.Surface { restitution: 1.0, friction: 0.0 } }
+    let _ = ground(mut w, d)
+    let bodies: Vec<physics.BodyId> = []
+    for i in 0..5u64 {
+        bodies.push(put(mut w, .Dynamic, 0.0, 2.0 + i.to_f32() * 1.01, 0.0))
+        let _ = add(mut w, bodies[i], sphere(0.5), d)
+    }
+    let first: f32 = 0.0
+    for b in bodies { first += view(w, b).mass * 10.0 * view(w, b).pose.p.y }
+    let highest: f32 = 0.0
+    for _ in 0..600u64 {
+        run(mut w, 1)
+        let energy: f32 = 0.0
+        for b in bodies {
+            let v = view(w, b)
+            energy += v.mass * (0.5 * v.velocity.length_sq() + 10.0 * v.pose.p.y)
+        }
+        highest = physics.most(highest, energy)
+    }
+    assert highest < first * 1.03
+}
+
+test "a box sleeps although one that has left it still moves" {
+    let w = World.new(WorldDef {})
+    let _ = ground(mut w, ShapeDef { surface: physics.Surface { friction: 0.0 } })
+    let a = put(mut w, .Dynamic, 0.0, 0.5, 0.0)
+    let _ = add(mut w, a, box(0.5, 0.5, 0.5), ShapeDef {})
+    let b = put(mut w, .Dynamic, 1.0, 0.5, 0.0)
+    let _ = add(mut w, b, box(0.5, 0.5, 0.5), ShapeDef {})
+    run(mut w, 10)
+    assert w.counts().islands == 1
+    assert w.set_velocity(b, vec(2.0, 0.0, 0.0), math.Vec3.ZERO)
+    run(mut w, 120)
+    assert !view(w, a).is_awake && view(w, b).is_awake && w.counts().islands == 2
+}

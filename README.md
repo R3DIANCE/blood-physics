@@ -1,0 +1,131 @@
+# blood-physics
+
+Rigid bodies for [Blood](https://blood-lang.org/), in 2D and in 3D. Two packages with the same way
+of doing things, so that a project pays only for the one it uses.
+
+![Shapes rain on a hinged bridge, a pyramid and a driven wheel](docs/2d.gif)
+![Shapes tumble down stairs while a ball on a chain swings through a wall](docs/3d.gif)
+
+Both pictures were drawn from what the packages computed ([`bench/demo.py`](bench/demo.py)).
+
+**Based on [Box2D](https://github.com/erincatto/box2d) and [Box3D](https://github.com/erincatto/box3d)
+by Erin Catto** (MIT). The solver, the joints and the collision of flat faces are his methods,
+written anew in Blood; [THIRD_PARTY.md](THIRD_PARTY.md) has the licences. This is a separate project
+that he neither made nor endorses.
+
+## Install
+
+| 2D | 3D |
+|---|---|
+| `blood pkg add github:R3DIANCE/blood-physics@v0.1.0 --path physics2` | `blood pkg add github:R3DIANCE/blood-physics@v0.1.0 --path physics3` |
+
+and beside either of them
+
+```sh
+blood pkg add github:R3DIANCE/blood-physics@v0.1.0 --path core --name physics
+blood pkg add math
+```
+
+`physics` has the handles, filters and surfaces that 2D and 3D share. `math` comes with Blood and has
+the vectors.
+
+## A first world
+
+```blood
+fn main() needs { std.sys.Stdio } fails { physics.Refused, std.sys.IoError } {
+    let w = physics2.World.new(physics2.WorldDef {})
+
+    let ground = w.add_body(physics2.BodyDef { kind: .Static })?
+    let _ = w.add_shape(ground, physics2.segment(math.Vec2 { x: -50.0, y: 0.0 }, math.Vec2 { x: 50.0, y: 0.0 }), physics2.ShapeDef {})?
+
+    let ball = w.add_body(physics2.BodyDef { pose: physics2.Pose { p: math.Vec2 { x: 0.0, y: 5.0 } } })?
+    let bouncy = physics.Surface { restitution: 0.5 }
+    let _ = w.add_shape(ball, physics2.circle(0.5), physics2.ShapeDef { surface: bouncy, hit_events: true })?
+
+    for i in 0..180u64 {
+        // The same time every step. A game loop calls this as often as real time has moved on.
+        let _ = w.step(1.0 / 60.0)
+        for hit in w.events.hits { std.sys.Stdio.write_out("step ${i}: hit at ${hit.speed} m/s\n")? }
+    }
+    if w.body(ball) is .Some(b) { std.sys.Stdio.write_out("height ${b.pose.p.y}, awake ${b.is_awake}\n")? }
+}
+```
+
+More programs, all of them run by CI: [2D](physics2/README.md), [3D](physics3/README.md), and
+[bodies beside the components of blood-ecs](examples/ecs/main.blood).
+
+## What it does
+
+| | physics2 | physics3 |
+|---|---|---|
+| Shapes | circle, capsule, convex polygon of up to 8 corners with or without rounding, segment, chain | sphere, capsule, box, convex hull of up to 64 corners |
+| Several shapes on a body | yes | yes |
+| Bodies | static, kinematic, dynamic; damping, gravity scale, fixed rotation, own mass | the same |
+| Surfaces | friction, restitution, rolling resistance, conveyor belts | the same |
+| Joints | distance, hinge, slider, weld, motor | distance, hinge, ball, slider, weld, motor |
+| In joints | limits, motors, springs, softness, force and torque | the same, and a cone limit for the ball |
+| Fast bodies | stop at static shapes; bullets stop at everything but other bullets | the same |
+| Events | contact begin and end, hard hits, sensor begin and end, fell asleep | the same |
+| Questions | ray cast (first or all), shape cast, overlap with a shape, a box or a point, contacts of a body with their impulses | the same |
+| Filters | category and mask bits, groups; joined bodies do not collide unless asked to | the same |
+| Sleep | by island | by island |
+| Debug drawing | you give a `Pen` that draws lines and circles | the same |
+
+**Not there yet:** triangle meshes, height fields, wheel joint, character mover, several threads,
+recording and replay, snapshots. In 3D the ground is therefore made of boxes and hulls. Sensors do
+not catch bodies that pass through them within one step.
+
+## Good to know
+
+- **Units** are metres, kilograms, seconds and radians. Bodies between 10 cm and 10 m behave best.
+  Shapes at rest may overlap by up to 5 mm; that is what keeps stacks quiet.
+- **Step with a fixed time**, such as 1/60 s. The package reads no clock.
+- **Handles** hold a generation. One that is out of date is harmless: questions return `.None`,
+  changes return `false`, and it never reaches the next owner of the slot.
+- **Bad input is refused**, not simulated: NaN, infinite or huge numbers, flat or tiny shapes and
+  stale handles give a typed `physics.Refused`. Coordinates end at 100 km; the precision of `f32`
+  gets coarse long before that, about 1 mm at 10 km.
+- **`tag`** on bodies, shapes and joints is a `u64` of yours, for example an entity.
+- **Deterministic:** the same calls give the same bits, in dev and release builds, on Windows and
+  Linux. `World.fingerprint` turns the state into one number to compare. A test holds fixed worlds
+  against numbers written down once. It was tested on x86-64 only. Creating things in another order
+  is another world.
+- **No allocation** in a step once the world has reached its working size.
+- **CPU:** Blood builds for x86-64 with AVX2 unless told otherwise. For older processors
+  (`BLOOD_CPU=x86-64`) the results stay the same, but fused multiply-adds become function calls and a
+  step can take 10 times as long.
+
+## Speed
+
+One thread, the same scenes, time step and substeps as the originals, on an i7-14700KF:
+
+| | physics2 | Box2D 3.2.0 | physics3 | Box3D 0.1.0 |
+|---|---|---|---|---|
+| one pyramid: 5,050 boxes in 2D, 4,095 in 3D | 1.9 ms | 1.4 ms | 3.5 ms | 6.8 ms |
+| 5,000 shapes rain into a bin | 1.6 ms | 1.1 ms | 7.6 ms | 12.4 ms |
+| 10,000 bodies in a net of joints | 5.0 ms | 3.5 ms | 14.4 ms | 10.7 ms |
+| one ray through 10,000 shapes | 0.8 µs | 0.6 µs | 1.4 µs | 1.7 µs |
+
+So the 3D package is mostly faster than Box3D on one thread and the 2D package slower than Box2D.
+Both originals can use several threads, these cannot yet. A body with a box takes about 0.6 KB in 2D
+and 0.7 KB in 3D, a touching pair 0.4 and 0.8 KB. [BENCHMARKS.md](BENCHMARKS.md) has every scene, the
+spread, the conditions and what was tried.
+
+## Tests
+
+- **Against Box2D and Box3D**, in CI: 44 small scenes, each body at each step.
+- **Against slow and simple code:** distances, contact points, hulls, masses, ray casts, overlaps.
+- **Against physics:** free fall, friction angle, pendulum, momentum, energy, bounce height, the
+  weight under a tower.
+- **Random worlds** in which bodies, shapes and joints come, go, jump and change, with everything
+  that must hold checked after every step.
+- Parts of the code were broken on purpose to see that a test notices.
+
+```sh
+blood check
+blood test --release
+```
+
+## Licence
+
+MIT, with the parts described in [THIRD_PARTY.md](THIRD_PARTY.md), also MIT.

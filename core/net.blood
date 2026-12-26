@@ -1,0 +1,552 @@
+/// `Net`: what is connected to what. It knows bodies, contacts and joints by slot number and
+/// nothing about their shape or position, so both worlds share it.
+///
+/// - The contacts and joints of a body are linked lists through the edges themselves.
+/// - Bodies that touch or are joined form an island. Islands sleep and wake as one. Touching merges
+///   two islands at once; an island that lost a connection is split when it is about to sleep.
+/// - Touching contacts have a colour. No two contacts of one colour share a dynamic body, so a
+///   colour can be solved in any order or side by side.
+///
+/// Persistent islands, graph colouring and the reserved colours for static contacts follow
+/// Box2D by Erin Catto (MIT); see THIRD_PARTY.md. The colour mask per body is this package's own.
+namespace physics
+
+/// How many colours there are. A contact that finds none free goes to [[OVERFLOW]].
+pub const COLORS: u32 = 24
+pub const OVERFLOW: u32 = 24
+/// Contacts between two dynamic bodies leave the last colours to static ones, which are solved
+/// last and so win.
+priv const SHARED_COLORS: u32 = 0x000F_FFFF
+priv const STATIC_COLORS: u32 = 0x00FF_FFFE
+
+/// One end of a contact or joint: its number and which end, plus one. 0 is the end of a list.
+@inline
+priv fn end_of(e: u32, side: u32) -> u32 { ((e << 1) | side) + 1 }
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind = .Static
+    pub is_used: bool = false
+    /// Place in [[Net]]`.awake`, or `NONE`.
+    pub awake: u32 = 0xFFFF_FFFF
+    /// The island, for every body that is not static.
+    pub island: u32 = 0xFFFF_FFFF
+    priv next: u32 = 0xFFFF_FFFF
+    priv prev: u32 = 0xFFFF_FFFF
+    /// First contact and first joint, as list ends.
+    pub contacts: u32 = 0
+    pub joints: u32 = 0
+    /// One bit for each colour this body is in.
+    priv colors: u32 = 0
+}
+
+/// A contact or a joint between bodies `a` and `b`.
+@derive(Copy)
+pub struct Edge {
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub next: [u32; 2] = [0, 0]
+    pub prev: [u32; 2] = [0, 0]
+    /// Place in the active list, or `NONE` while neither body is awake.
+    pub active: u32 = 0xFFFF_FFFF
+    /// Contacts only: the colour and the place in it.
+    pub color: u32 = 0xFFFF_FFFF
+    pub slot: u32 = 0
+    /// Whether it holds its bodies together: a touching contact, or any joint.
+    pub binds: bool = false
+}
+
+@derive(Copy)
+pub struct Island {
+    pub head: u32 = 0xFFFF_FFFF
+    pub tail: u32 = 0xFFFF_FFFF
+    pub count: u32 = 0
+    /// Connections lost since the island was last found whole.
+    pub cuts: u32 = 0
+    /// The step in which one of its bodies last refused to sleep.
+    pub stirred: u32 = 0
+}
+
+pub struct Net {
+    pub nodes: Vec<Node>
+    pub contacts: Vec<Edge>
+    pub joints: Vec<Edge>
+    pub islands: Vec<Island>
+    priv free_islands: Vec<u32>
+    /// Awake bodies that are not static.
+    pub awake: Vec<u32>
+    /// Contacts and joints with an awake body.
+    pub active_contacts: Vec<u32>
+    pub active_joints: Vec<u32>
+    /// The touching contacts of each colour, the overflow last.
+    pub colors: Vec<Vec<u32>>
+    pub touching: u64
+    priv stack: Vec<u32>
+}
+
+pub fn Net.new() -> Net {
+    let colors: Vec<Vec<u32>> = []
+    for _ in 0..COLORS + 1 { colors.push([]) }
+    Net {
+        nodes: [], contacts: [], joints: [], islands: [], free_islands: [], awake: [], active_contacts: [],
+        active_joints: [], colors: move colors, touching: 0, stack: [],
+    }
+}
+
+@inline
+pub fn Net.is_awake(n: Net, body: u32) -> bool { n.nodes[body].awake != NONE }
+
+/// Adds body `i`, a new slot or one that was given back.
+pub fn Net.add_body(mut n: Net, i: u32, kind: Kind, awake: bool) {
+    while n.nodes.len() <= i { n.nodes.push(Node {}) }
+    n.nodes[i] = Node { kind: kind, is_used: true }
+    if kind is .Static { return }
+    let island = n.take_island()
+    n.join_island(i, island)
+    if awake { n.wake_node(i) }
+}
+
+/// Removes a body that has no contacts and joints left.
+pub fn Net.remove_body(mut n: Net, i: u32) {
+    assert n.nodes[i].contacts == 0 && n.nodes[i].joints == 0
+    n.sleep_node(i)
+    if n.nodes[i].island != NONE { n.leave_island(i) }
+    n.nodes[i] = Node {}
+}
+
+priv fn Net.take_island(mut n: Net) -> u32 {
+    let k = n.free_islands.len()
+    if k > 0 {
+        let i = n.free_islands[k - 1]
+        n.free_islands.truncate(k - 1)
+        n.islands[i] = Island {}
+        return i
+    }
+    n.islands.push(Island {})
+    (n.islands.len() - 1).to_u32()
+}
+
+priv fn Net.join_island(mut n: Net, i: u32, island: u32) {
+    let tail = n.islands[island].tail
+    n.nodes[i].island = island
+    n.nodes[i].prev = tail
+    n.nodes[i].next = NONE
+    if tail == NONE { n.islands[island].head = i } else { n.nodes[tail].next = i }
+    n.islands[island].tail = i
+    n.islands[island].count += 1
+}
+
+priv fn Net.leave_island(mut n: Net, i: u32) {
+    let island = n.nodes[i].island
+    let prev = n.nodes[i].prev
+    let next = n.nodes[i].next
+    if prev == NONE { n.islands[island].head = next } else { n.nodes[prev].next = next }
+    if next == NONE { n.islands[island].tail = prev } else { n.nodes[next].prev = prev }
+    n.islands[island].count -= 1
+    n.nodes[i].island = NONE
+    if n.islands[island].count == 0 { n.free_islands.push(island) }
+}
+
+/// The number of islands.
+pub fn Net.island_count(n: Net) -> u64 { n.islands.len() - n.free_islands.len() }
+
+/// Merges the islands of two bodies. The smaller one is relabelled.
+priv fn Net.merge(mut n: Net, a: u32, b: u32) {
+    let keep = n.nodes[a].island
+    let gone = n.nodes[b].island
+    if keep == gone { return }
+    if n.islands[keep].count < n.islands[gone].count {
+        let x = keep
+        keep = gone
+        gone = x
+    }
+    let i = n.islands[gone].head
+    while i != NONE {
+        n.nodes[i].island = keep
+        i = n.nodes[i].next
+    }
+    let head = n.islands[gone].head
+    let tail = n.islands[keep].tail
+    n.nodes[tail].next = head
+    n.nodes[head].prev = tail
+    n.islands[keep].tail = n.islands[gone].tail
+    n.islands[keep].count += n.islands[gone].count
+    n.islands[keep].cuts += n.islands[gone].cuts
+    n.free_islands.push(gone)
+}
+
+@inline
+priv fn Net.wake_node(mut n: Net, i: u32) {
+    n.nodes[i].awake = n.awake.len().to_u32()
+    n.awake.push(i)
+}
+
+@inline
+priv fn Net.sleep_node(mut n: Net, i: u32) {
+    let at = n.nodes[i].awake
+    if at == NONE { return }
+    let last = n.awake[n.awake.len() - 1]
+    n.awake[at] = last
+    n.nodes[last].awake = at
+    n.awake.truncate(n.awake.len() - 1)
+    n.nodes[i].awake = NONE
+}
+
+@inline
+priv fn edge_push(mut nodes: Vec<Node>, mut edges: Vec<Edge>, e: u32, side: u64, body: u32, joints: bool) {
+    let end = end_of(e, side.to_u32())
+    let first = if joints { nodes[body].joints } else { nodes[body].contacts }
+    edges[e].prev[side] = 0
+    edges[e].next[side] = first
+    if first != 0 { edges[(first - 1) >> 1].prev[(first - 1) & 1] = end }
+    if joints { nodes[body].joints = end } else { nodes[body].contacts = end }
+}
+
+@inline
+priv fn edge_pull(mut nodes: Vec<Node>, mut edges: Vec<Edge>, e: u32, side: u64, body: u32, joints: bool) {
+    let prev = edges[e].prev[side]
+    let next = edges[e].next[side]
+    if next != 0 { edges[(next - 1) >> 1].prev[(next - 1) & 1] = prev }
+    if prev != 0 {
+        edges[(prev - 1) >> 1].next[(prev - 1) & 1] = next
+    } else if joints {
+        nodes[body].joints = next
+    } else {
+        nodes[body].contacts = next
+    }
+}
+
+@inline
+priv fn activate(mut edges: Vec<Edge>, mut active: Vec<u32>, e: u32) {
+    if edges[e].active != NONE { return }
+    edges[e].active = active.len().to_u32()
+    active.push(e)
+}
+
+@inline
+priv fn deactivate(mut edges: Vec<Edge>, mut active: Vec<u32>, e: u32) {
+    let at = edges[e].active
+    if at == NONE { return }
+    let last = active[active.len() - 1]
+    active[at] = last
+    edges[last].active = at
+    active.truncate(active.len() - 1)
+    edges[e].active = NONE
+}
+
+/// Adds contact `e` between bodies that are close. It does not touch yet.
+pub fn Net.add_contact(mut n: Net, e: u32, a: u32, b: u32) {
+    if e == n.contacts.len() { n.contacts.push(Edge {}) }
+    n.contacts[e] = Edge { a: a, b: b }
+    edge_push(mut n.nodes, mut n.contacts, e, 0, a, false)
+    edge_push(mut n.nodes, mut n.contacts, e, 1, b, false)
+    if n.is_awake(a) || n.is_awake(b) { activate(mut n.contacts, mut n.active_contacts, e) }
+}
+
+pub fn Net.remove_contact(mut n: Net, e: u32) {
+    if n.contacts[e].binds { n.end_touch(e) }
+    deactivate(mut n.contacts, mut n.active_contacts, e)
+    let a = n.contacts[e].a
+    let b = n.contacts[e].b
+    edge_pull(mut n.nodes, mut n.contacts, e, 0, a, false)
+    edge_pull(mut n.nodes, mut n.contacts, e, 1, b, false)
+}
+
+/// Contact `e` touches from now on: it gets a colour and joins the islands of its bodies.
+pub fn Net.begin_touch(mut n: Net, e: u32) {
+    let a = n.contacts[e].a
+    let b = n.contacts[e].b
+    n.contacts[e].binds = true
+    n.touching += 1
+    n.bind(a, b)
+    n.color(e)
+}
+
+/// Contact `e` no longer touches.
+pub fn Net.end_touch(mut n: Net, e: u32) {
+    n.contacts[e].binds = false
+    n.touching -= 1
+    n.uncolor(e)
+    n.cut(n.contacts[e].a, n.contacts[e].b)
+}
+
+pub fn Net.add_joint(mut n: Net, e: u32, a: u32, b: u32) {
+    if e == n.joints.len() { n.joints.push(Edge {}) }
+    n.joints[e] = Edge { a: a, b: b, binds: true }
+    edge_push(mut n.nodes, mut n.joints, e, 0, a, true)
+    edge_push(mut n.nodes, mut n.joints, e, 1, b, true)
+    if n.is_awake(a) || n.is_awake(b) { activate(mut n.joints, mut n.active_joints, e) }
+    n.bind(a, b)
+}
+
+pub fn Net.remove_joint(mut n: Net, e: u32) {
+    let a = n.joints[e].a
+    let b = n.joints[e].b
+    deactivate(mut n.joints, mut n.active_joints, e)
+    edge_pull(mut n.nodes, mut n.joints, e, 0, a, true)
+    edge_pull(mut n.nodes, mut n.joints, e, 1, b, true)
+    n.joints[e].binds = false
+    n.cut(a, b)
+}
+
+/// Whether both bodies are dynamic, which is when a connection carries sleep and motion across.
+@inline
+priv fn Net.both_dynamic(n: Net, a: u32, b: u32) -> bool {
+    n.nodes[a].kind is .Dynamic && n.nodes[b].kind is .Dynamic
+}
+
+priv fn Net.bind(mut n: Net, a: u32, b: u32) {
+    if !n.both_dynamic(a, b) { return }
+    if n.is_awake(a) != n.is_awake(b) {
+        n.wake(a)
+        n.wake(b)
+    }
+    n.merge(a, b)
+}
+
+@inline
+priv fn Net.cut(mut n: Net, a: u32, b: u32) {
+    if n.both_dynamic(a, b) { n.islands[n.nodes[a].island].cuts += 1 }
+}
+
+/// Whether every dynamic body of contact `e` is awake, so that it can be solved.
+@inline
+priv fn Net.is_solvable(n: Net, e: u32) -> bool {
+    let a = n.nodes[n.contacts[e].a]
+    let b = n.nodes[n.contacts[e].b]
+    let da = a.kind is .Dynamic
+    let db = b.kind is .Dynamic
+    (da || db) && (!da || a.awake != NONE) && (!db || b.awake != NONE)
+}
+
+/// Gives touching contact `e` a colour neither of its dynamic bodies has.
+priv fn Net.color(mut n: Net, e: u32) {
+    if n.contacts[e].color != NONE || !n.is_solvable(e) { return }
+    let a = n.contacts[e].a
+    let b = n.contacts[e].b
+    let da = n.nodes[a].kind is .Dynamic
+    let db = n.nodes[b].kind is .Dynamic
+    let used = (if da { n.nodes[a].colors } else { 0 }) | (if db { n.nodes[b].colors } else { 0 })
+    let free = (if da && db { SHARED_COLORS } else { STATIC_COLORS }) & ~used
+    let color = OVERFLOW
+    if free != 0 {
+        color = if da && db { free.trailing_zeros() } else { 31 - free.leading_zeros() }
+        if da { n.nodes[a].colors = n.nodes[a].colors | (1 << color) }
+        if db { n.nodes[b].colors = n.nodes[b].colors | (1 << color) }
+    }
+    n.contacts[e].color = color
+    n.contacts[e].slot = n.colors[color].len().to_u32()
+    n.colors[color].push(e)
+}
+
+priv fn Net.uncolor(mut n: Net, e: u32) {
+    let color = n.contacts[e].color
+    if color == NONE { return }
+    if color != OVERFLOW {
+        let a = n.contacts[e].a
+        let b = n.contacts[e].b
+        if n.nodes[a].kind is .Dynamic { n.nodes[a].colors = n.nodes[a].colors & ~(1 << color) }
+        if n.nodes[b].kind is .Dynamic { n.nodes[b].colors = n.nodes[b].colors & ~(1 << color) }
+    }
+    let at = n.contacts[e].slot
+    let last = n.colors[color].len() - 1
+    let moved = n.colors[color][last]
+    n.colors[color][at] = moved
+    n.contacts[moved].slot = at
+    n.colors[color].truncate(last)
+    n.contacts[e].color = NONE
+}
+
+/// Wakes a body and everything it is connected to. Returns whether it was asleep.
+pub fn Net.wake(mut n: Net, body: u32) -> bool {
+    let island = n.nodes[body].island
+    if island == NONE || n.is_awake(body) { return false }
+    let head = n.islands[island].head
+    let i = head
+    while i != NONE {
+        n.wake_node(i)
+        i = n.nodes[i].next
+    }
+    i = head
+    while i != NONE {
+        let at = n.nodes[i].contacts
+        while at != 0 {
+            let e = (at - 1) >> 1
+            activate(mut n.contacts, mut n.active_contacts, e)
+            if n.contacts[e].binds { n.color(e) }
+            at = n.contacts[e].next[(at - 1) & 1]
+        }
+        at = n.nodes[i].joints
+        while at != 0 {
+            let e = (at - 1) >> 1
+            activate(mut n.joints, mut n.active_joints, e)
+            at = n.joints[e].next[(at - 1) & 1]
+        }
+        i = n.nodes[i].next
+    }
+    true
+}
+
+/// Puts an awake island to sleep, with the contacts and joints only it kept active.
+pub fn Net.sleep_island(mut n: Net, island: u32) {
+    let head = n.islands[island].head
+    let i = head
+    while i != NONE {
+        n.sleep_node(i)
+        i = n.nodes[i].next
+    }
+    i = head
+    while i != NONE {
+        let at = n.nodes[i].contacts
+        while at != 0 {
+            let e = (at - 1) >> 1
+            let side = (at - 1) & 1
+            if !n.is_solvable(e) { n.uncolor(e) }
+            let other = if side == 0 { n.contacts[e].b } else { n.contacts[e].a }
+            if !n.is_awake(other) { deactivate(mut n.contacts, mut n.active_contacts, e) }
+            at = n.contacts[e].next[side]
+        }
+        at = n.nodes[i].joints
+        while at != 0 {
+            let e = (at - 1) >> 1
+            let side = (at - 1) & 1
+            let other = if side == 0 { n.joints[e].b } else { n.joints[e].a }
+            if !n.is_awake(other) { deactivate(mut n.joints, mut n.active_joints, e) }
+            at = n.joints[e].next[side]
+        }
+        i = n.nodes[i].next
+    }
+}
+
+/// Finds the parts of an island that lost connections and makes each its own island.
+pub fn Net.split_island(mut n: Net, island: u32) {
+    if n.islands[island].cuts == 0 { return }
+    let stirred = n.islands[island].stirred
+    // Take the list apart; its links are free to be rewritten once every body is on the stack.
+    let bodies: Vec<u32> = []
+    std.mem.swap(mut bodies, mut n.stack)
+    bodies.clear()
+    let i = n.islands[island].head
+    while i != NONE {
+        bodies.push(i)
+        n.nodes[i].island = NONE
+        i = n.nodes[i].next
+    }
+    n.free_islands.push(island)
+    let count = bodies.len()
+    for k in 0..count {
+        let seed = bodies[k]
+        if n.nodes[seed].island != NONE { continue }
+        let part = n.take_island()
+        n.islands[part].stirred = stirred
+        n.join_island(seed, part)
+        bodies.push(seed)
+        while bodies.len() > count {
+            let top = bodies.len() - 1
+            let at_body = bodies[top]
+            bodies.truncate(top)
+            let at = n.nodes[at_body].contacts
+            while at != 0 {
+                let e = (at - 1) >> 1
+                let side = (at - 1) & 1
+                if n.contacts[e].binds {
+                    let other = if side == 0 { n.contacts[e].b } else { n.contacts[e].a }
+                    if n.nodes[other].kind is .Dynamic && n.nodes[other].island == NONE && n.nodes[at_body].kind is .Dynamic {
+                        n.join_island(other, part)
+                        bodies.push(other)
+                    }
+                }
+                at = n.contacts[e].next[side]
+            }
+            at = n.nodes[at_body].joints
+            while at != 0 {
+                let e = (at - 1) >> 1
+                let side = (at - 1) & 1
+                let other = if side == 0 { n.joints[e].b } else { n.joints[e].a }
+                if n.nodes[other].kind is .Dynamic && n.nodes[other].island == NONE && n.nodes[at_body].kind is .Dynamic {
+                    n.join_island(other, part)
+                    bodies.push(other)
+                }
+                at = n.joints[e].next[side]
+            }
+        }
+    }
+    std.mem.swap(mut bodies, mut n.stack)
+}
+
+/// Checks every list, colour and island, for tests.
+pub fn Net.check(n: Net) {
+    let awake: u64 = 0
+    for i in 0..n.nodes.len() {
+        let node = n.nodes[i]
+        if !node.is_used { continue }
+        if node.awake != NONE {
+            awake += 1
+            assert n.awake[node.awake] == i
+        }
+        assert (node.kind is .Static) == (node.island == NONE)
+        let colors: u32 = 0
+        let at = node.contacts
+        let prev: u32 = 0
+        while at != 0 {
+            let e = n.contacts[(at - 1) >> 1]
+            let side = (at - 1) & 1
+            assert e.prev[side] == prev
+            assert (if side == 0 { e.a } else { e.b }) == i
+            if e.color != NONE && e.color != OVERFLOW && node.kind is .Dynamic {
+                assert (colors & (1 << e.color)) == 0
+                colors |= 1 << e.color
+            }
+            assert (e.active != NONE) == (n.is_awake(e.a) || n.is_awake(e.b))
+            if e.active != NONE { assert n.active_contacts[e.active] == (at - 1) >> 1 }
+            assert (e.color != NONE) == (e.binds && n.is_solvable((at - 1) >> 1))
+            if e.color != NONE { assert n.colors[e.color][e.slot] == (at - 1) >> 1 }
+            if e.binds && n.both_dynamic(e.a, e.b) { assert n.nodes[e.a].island == n.nodes[e.b].island }
+            prev = at
+            at = e.next[side]
+        }
+        assert colors == node.colors
+        at = node.joints
+        prev = 0
+        while at != 0 {
+            let e = n.joints[(at - 1) >> 1]
+            let side = (at - 1) & 1
+            assert e.prev[side] == prev
+            assert (e.active != NONE) == (n.is_awake(e.a) || n.is_awake(e.b))
+            if e.active != NONE { assert n.active_joints[e.active] == (at - 1) >> 1 }
+            if n.both_dynamic(e.a, e.b) { assert n.nodes[e.a].island == n.nodes[e.b].island }
+            prev = at
+            at = e.next[side]
+        }
+        if node.island != NONE {
+            let s = n.islands[node.island]
+            assert (s.head == i) == (node.prev == NONE)
+            assert (s.tail == i) == (node.next == NONE)
+            assert (node.awake != NONE) == n.is_awake(s.head)
+        }
+    }
+    assert awake == n.awake.len()
+    for k in 0..n.islands.len() {
+        let count: u32 = 0
+        if n.free_islands.contains(k.to_u32()) { continue }
+        let i = n.islands[k].head
+        while i != NONE {
+            count += 1
+            assert n.nodes[i].island == k
+            i = n.nodes[i].next
+        }
+        assert count == n.islands[k].count
+    }
+}
+
+pub fn Net.bytes(n: Net) -> u64 {
+    let sum = n.nodes.cap() * std.mem.size_of<Node>() + (n.contacts.cap() + n.joints.cap()) * std.mem.size_of<Edge>()
+    sum += n.islands.cap() * std.mem.size_of<Island>()
+    sum += (n.awake.cap() + n.active_contacts.cap() + n.active_joints.cap() + n.stack.cap() + n.free_islands.cap()) * 4
+    for c in n.colors { sum += c.cap() * 4 }
+    sum
+}
+
+/// The next body of the same island, or `NONE`.
+@inline
+pub fn Net.next_of(n: Net, i: u32) -> u32 { n.nodes[i].next }

@@ -1,0 +1,12 @@
+/// The parts of a rigid body engine that do not care about the number of dimensions: handles, the
+/// bounding box tree, contact pairs, islands, sleeping, graph colouring, filters and step
+/// settings. `physics2` and `physics3` are built on it; you rarely add it yourself.
+Package {
+    name: "physics"
+    version: "0.1.0"
+    caps: []
+    batches: [
+        Batch { name: "physics", include: ["core/*.blood"], exclude: ["core/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["core/*_tests.blood"] }
+    ]
+}

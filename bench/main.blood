@@ -1,0 +1,48 @@
+namespace bench
+
+/// `bench FILE STEPS time` or `bench FILE STEPS dump EVERY`
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let bytes = std.sys.Fs.read(args[0])?
+        let words: Vec<f32> = []
+        for i in 0..bytes.len() / 4 {
+            let b = i * 4
+            words.push(f32.from_bits(bytes[b].to_u32() | (bytes[b + 1].to_u32() << 8) | (bytes[b + 2].to_u32() << 16) | (bytes[b + 3].to_u32() << 24)))
+        }
+        let steps = std.num.parse_u64(args[1]) ?? 1
+        let every = if args[2] == "dump" { std.num.parse_u64(args[3]) ?? 1 } else { 0u64 }
+        let out = if args[0].ends_with(".3d") { run3(move words, steps, every) } else { run2(move words, steps, every) }
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+/// Reads one number after the other.
+struct Tape { words: Vec<f32>, at: u64 }
+fn Tape.next(mut t: Tape) -> f32 {
+    t.at += 1
+    t.words[t.at - 1]
+}
+fn Tape.v2(mut t: Tape) -> math.Vec2 {
+    let x = t.next()
+    math.Vec2 { x: x, y: t.next() }
+}
+fn Tape.v3(mut t: Tape) -> math.Vec3 {
+    let x = t.next()
+    let y = t.next()
+    math.Vec3 { x: x, y: y, z: t.next() }
+}
+fn Tape.quat(mut t: Tape) -> math.Quat {
+    let v = t.v3()
+    math.Quat { x: v.x, y: v.y, z: v.z, w: t.next() }
+}
+fn Tape.has_more(t: Tape) -> bool { t.at < t.words.len() }
+
+/// Mean, median, 99th percentile and worst of the step times, in microseconds.
+fn times(move ns: Vec<u64>) -> str {
+    let sum: u64 = 0
+    for x in ns { sum += x }
+    ns.sort()
+    let n = ns.len()
+    "mean ${sum.to_f64() / n.to_f64() / 1000.0} p50 ${ns[n / 2].to_f64() / 1000.0} p99 ${ns[n * 99 / 100].to_f64() / 1000.0} max ${ns[n - 1].to_f64() / 1000.0}"
+}

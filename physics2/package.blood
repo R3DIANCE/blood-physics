@@ -1,0 +1,16 @@
+/// 2D rigid bodies: circles, capsules, convex polygons, segments and chains with stacking, joints,
+/// sensors, events, ray casts and continuous collision. Caller-driven fixed steps, no host access,
+/// no allocation once warm. Based on Box2D by Erin Catto.
+Package {
+    name: "physics2"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "physics" }
+    ]
+    batches: [
+        Batch { name: "physics2", include: ["physics2/*.blood"], exclude: ["physics2/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["physics2/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,124 @@
+/// Units, limits and the small value types both worlds share.
+/// Based on Box2D and Box3D by Erin Catto (MIT); see THIRD_PARTY.md.
+namespace physics
+
+/// Lengths are in metres. Collision keeps shapes about this far inside each other, which is what
+/// lets resting contacts stay put.
+pub const SLOP: f32 = 0.005
+/// Contacts exist from this far apart, so that a body is slowed down before it arrives.
+pub const SPECULATIVE: f32 = 0.02
+/// The furthest a body may turn in one step, a quarter of a half turn.
+pub const MAX_TURN: f32 = 0.785398163
+/// The most a tree box is larger than its shape, so that small moves leave the tree alone.
+pub const MAX_MARGIN: f32 = 0.05
+pub const MARGIN_FRACTION: f32 = 0.125
+/// Seconds of rest before an island sleeps.
+pub const TIME_TO_SLEEP: f32 = 0.5
+/// Coordinates and sizes beyond this are refused.
+pub const HUGE: f32 = 100_000.0
+/// How far two touching bodies may move against each other before their contact is worked out
+/// again. Until then the old contact points are moved along.
+pub const RECYCLE: f32 = 0.05
+pub const RECYCLE_COS: f32 = 0.98
+
+/// What moves a body.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Never moves. Ground and walls.
+    Static
+    /// Moves at the velocity you set and pushes others without being pushed. Platforms, doors.
+    Kinematic
+    /// Moves by forces, contacts and joints.
+    Dynamic
+}
+
+/// Which shapes notice each other. Two shapes collide when each one's `mask` has a bit of the
+/// other's `category`. A shared `group` other than 0 decides first: positive always collides,
+/// negative never.
+@derive(Copy, Eq, Show)
+pub struct Filter {
+    pub category: u64 = 1
+    pub mask: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    pub group: i32 = 0
+}
+
+@inline
+pub fn Filter.accepts(a: Filter, b: Filter) -> bool {
+    if a.group == b.group && a.group != 0 { return a.group > 0 }
+    (a.mask & b.category) != 0 && (a.category & b.mask) != 0
+}
+
+/// How a surface behaves.
+@derive(Copy, Eq, Show)
+pub struct Surface {
+    /// Coulomb friction. Two surfaces use the square root of the product.
+    pub friction: f32 = 0.6
+    /// Bounce, from 0 to 1. Two surfaces use the larger one.
+    pub restitution: f32 = 0.0
+    /// Slows down rolling circles, spheres and capsules. Two surfaces use the larger one.
+    pub rolling_resistance: f32 = 0.0
+}
+
+/// A spring and damper in the form the solver uses.
+@derive(Copy)
+pub struct Soft {
+    pub bias: f32 = 0.0
+    pub mass: f32 = 1.0
+    pub impulse: f32 = 0.0
+}
+
+/// The softness of a spring with `hertz` and `damping` (1 is critical) for steps of `h` seconds.
+@inline
+pub fn Soft.new(hertz: f32, damping: f32, h: f32) -> Soft {
+    if hertz == 0.0 { return Soft { bias: 0.0, mass: 0.0, impulse: 0.0 } }
+    let omega = 6.28318531 * hertz
+    let a1 = 2.0 * damping + h * omega
+    let a2 = h * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Soft { bias: omega / a1, mass: a2 * a3, impulse: a3 }
+}
+
+/// The smaller of two numbers; `b` if either is NaN.
+@inline(always)
+pub fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+/// The larger of two numbers; `b` if either is NaN.
+@inline(always)
+pub fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+/// `x` moved into `lo..=hi`.
+@inline(always)
+pub fn within(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+/// Whether `x` is a number of at most `limit` either way.
+@inline(always)
+pub fn is_within(x: f32, limit: f32) -> bool { x >= -limit && x <= limit }
+
+/// What the last step did.
+@derive(Copy, Eq, Show, Default)
+pub struct Counts {
+    pub bodies: u64
+    pub awake_bodies: u64
+    pub shapes: u64
+    /// Pairs of shapes whose boxes are close.
+    pub contacts: u64
+    /// Pairs that touch.
+    pub touching: u64
+    pub joints: u64
+    pub islands: u64
+    /// Contacts the graph had no colour left for. They are solved one by one.
+    pub overflow: u64
+    /// Contacts whose points were moved along rather than worked out again.
+    pub recycled: u64
+    /// Height of the tree of moving shapes.
+    pub tree_height: u64
+}
+
+/// Which shapes a ray cast, shape cast or overlap test sees. Sensors are never seen.
+@derive(Copy, Eq, Show)
+pub struct Lens {
+    pub category: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    pub mask: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    /// Shapes of this body are left out, for example of the one that asks.
+    pub skip: BodyId = BodyId.NONE
+}
+
+@inline
+pub fn Lens.sees(l: Lens, f: Filter) -> bool { (l.mask & f.category) != 0 && (l.category & f.mask) != 0 }

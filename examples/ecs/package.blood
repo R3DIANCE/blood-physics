@@ -1,0 +1,13 @@
+/// Bodies beside the components of blood-ecs. Not published, and nothing in the physics packages
+/// needs it.
+Package {
+    name: "with_ecs"
+    entry: "with_ecs.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "ecs", source: .Git { url: "https://github.com/R3DIANCE/blood-ecs.git", tag: "v0.1.2" } }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "physics" }
+        Dep { name: "physics2" }
+    ]
+}

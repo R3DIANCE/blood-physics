@@ -1,0 +1,368 @@
+/// The contact solver: soft steps with substeps, eight contacts of one colour at a time.
+/// The method is that of Box2D by Erin Catto (MIT); see THIRD_PARTY.md. The data layout is this
+/// package's own.
+namespace physics2
+
+/// What the solver changes about a body, relative to where the step began.
+@derive(Copy)
+struct State {
+    v: math.Vec2 = math.Vec2.ZERO
+    w: f32 = 0.0
+    dp: math.Vec2 = math.Vec2.ZERO
+    dq: Rot = Rot {}
+}
+
+/// A state as it is stored: eight numbers in a row, because only then the compiler loads eight
+/// bodies with eight instructions. Number 0 stands for every static body.
+@repr(C)
+@derive(Copy)
+struct Slot { m: [f32; 8] }
+
+@inline(always)
+fn State.close(s: State) -> Slot { Slot { m: [s.v.x, s.v.y, s.w, 0.0, s.dp.x, s.dp.y, s.dq.c, s.dq.s] } }
+@inline(always)
+fn Slot.open(s: Slot) -> State { State { v: vec(s.m[0], s.m[1]), w: s.m[2], dp: vec(s.m[4], s.m[5]), dq: Rot { c: s.m[6], s: s.m[7] } } }
+@inline(always)
+fn Slot.v(s: Slot) -> math.Vec2 { vec(s.m[0], s.m[1]) }
+@inline(always)
+fn Slot.w(s: Slot) -> f32 { s.m[2] }
+@inline(always)
+fn Slot.set_speed(mut s: Slot, v: math.Vec2, w: f32) {
+    s.m[0] = v.x
+    s.m[1] = v.y
+    s.m[2] = w
+}
+
+@inline(always)
+fn gather(st: Vec<Slot>, i: [u32; 8]) -> physics.Rows {
+    physics.Rows {
+        r0: physics.load(st[i[0]].m), r1: physics.load(st[i[1]].m), r2: physics.load(st[i[2]].m), r3: physics.load(st[i[3]].m),
+        r4: physics.load(st[i[4]].m), r5: physics.load(st[i[5]].m), r6: physics.load(st[i[6]].m), r7: physics.load(st[i[7]].m),
+    }.turned(false)
+}
+
+@inline(always)
+fn scatter(mut st: Vec<Slot>, i: [u32; 8], m: physics.Rows) {
+    let t = m.turned(false)
+    st[i[0]].m = physics.store(t.r0)
+    st[i[1]].m = physics.store(t.r1)
+    st[i[2]].m = physics.store(t.r2)
+    st[i[3]].m = physics.store(t.r3)
+    st[i[4]].m = physics.store(t.r4)
+    st[i[5]].m = physics.store(t.r5)
+    st[i[6]].m = physics.store(t.r6)
+    st[i[7]].m = physics.store(t.r7)
+}
+
+const NIL: [f32; 8] = [0.0; 8]
+
+/// The first or second point of eight contacts.
+@derive(Copy)
+struct BlockPoint {
+    ax: [f32; 8] = NIL
+    ay: [f32; 8] = NIL
+    bx: [f32; 8] = NIL
+    by: [f32; 8] = NIL
+    /// The gap without the share of the anchors, which is added again as the bodies turn.
+    gap: [f32; 8] = NIL
+    speed: [f32; 8] = NIL
+    normal_mass: [f32; 8] = NIL
+    tangent_mass: [f32; 8] = NIL
+    normal: [f32; 8] = NIL
+    tangent: [f32; 8] = NIL
+    total: [f32; 8] = NIL
+    bounce: [f32; 8] = NIL
+}
+
+/// Eight contacts that share no dynamic body. Unused lanes have no mass and act on body 0.
+@derive(Copy)
+struct Block {
+    contact: [u32; 8] = [0xFFFF_FFFF; 8]
+    a: [u32; 8] = [0; 8]
+    b: [u32; 8] = [0; 8]
+    nx: [f32; 8] = NIL
+    ny: [f32; 8] = NIL
+    ma: [f32; 8] = NIL
+    ia: [f32; 8] = NIL
+    mb: [f32; 8] = NIL
+    ib: [f32; 8] = NIL
+    bias: [f32; 8] = NIL
+    soft_mass: [f32; 8] = NIL
+    soft_impulse: [f32; 8] = NIL
+    friction: [f32; 8] = NIL
+    restitution: [f32; 8] = NIL
+    belt: [f32; 8] = NIL
+    rolling: [f32; 8] = NIL
+    rolling_mass: [f32; 8] = NIL
+    rolling_impulse: [f32; 8] = NIL
+    p: [BlockPoint; 2] = [BlockPoint {}; 2]
+}
+
+/// Copies one contact into a lane. [[Block.finish]] works out the rest for all eight at once.
+@inline(always)
+fn Block.set(mut k: Block, i: u64, e: u32, c: Contact, a: u32, b: u32, ma: Inverse, mb: Inverse, soft: physics.Soft, st: Vec<Slot>) {
+    k.contact[i] = e
+    k.a[i] = a
+    k.b[i] = b
+    k.nx[i] = c.normal.x
+    k.ny[i] = c.normal.y
+    k.ma[i] = ma.mass
+    k.ia[i] = ma.inertia
+    k.mb[i] = mb.mass
+    k.ib[i] = mb.inertia
+    k.bias[i] = soft.bias * soft.mass
+    k.soft_mass[i] = soft.mass
+    k.soft_impulse[i] = soft.impulse
+    k.friction[i] = c.friction
+    k.restitution[i] = c.restitution
+    k.belt[i] = c.belt
+    k.rolling[i] = c.rolling
+    k.rolling_impulse[i] = c.rolling_impulse
+    let is_heard = c.restitution > 0.0 || (c.flags & HIT_EVENTS) != 0
+    for j in 0..c.n {
+        let p = c.p[j]
+        k.p[j].ax[i] = p.ra.x
+        k.p[j].ay[i] = p.ra.y
+        k.p[j].bx[i] = p.rb.x
+        k.p[j].by[i] = p.rb.y
+        k.p[j].gap[i] = p.gap
+        // Marks the point as there.
+        k.p[j].normal_mass[i] = 1.0
+        k.p[j].normal[i] = p.normal
+        k.p[j].tangent[i] = p.tangent
+        if is_heard {
+            let va = st[a].v().add(spin(st[a].w(), p.ra))
+            let vb = st[b].v().add(spin(st[b].w(), p.rb))
+            k.p[j].speed[i] = vb.sub(va).dot(c.normal)
+        }
+    }
+}
+
+/// The effective masses, once every lane is filled. Points that are not there keep a mass of 0.
+@inline(always)
+fn Block.finish(mut k: Block) {
+    let nx = physics.load(k.nx)
+    let ny = physics.load(k.ny)
+    let ia = physics.load(k.ia)
+    let ib = physics.load(k.ib)
+    let m_sum = physics.load(k.ma) + physics.load(k.mb)
+    k.rolling_mass = physics.store(physics.one_over(ia + ib))
+    for j in 0..2u64 {
+        let ax = physics.load(k.p[j].ax)
+        let ay = physics.load(k.p[j].ay)
+        let bx = physics.load(k.p[j].bx)
+        let by = physics.load(k.p[j].by)
+        let is_there = physics.load(k.p[j].normal_mass)
+        k.p[j].gap = physics.store(physics.minus(physics.minus(physics.load(k.p[j].gap), bx - ax, nx), by - ay, ny))
+        let na = physics.minus(ax * ny, ay, nx)
+        let nb = physics.minus(bx * ny, by, nx)
+        let ta = physics.plus(ax * nx, ay, ny)
+        let tb = physics.plus(bx * nx, by, ny)
+        k.p[j].normal_mass = physics.store(is_there * physics.one_over(physics.plus(physics.plus(m_sum, ia * na, na), ib * nb, nb)))
+        k.p[j].tangent_mass = physics.store(is_there * physics.one_over(physics.plus(physics.plus(m_sum, ia * ta, ta), ib * tb, tb)))
+    }
+}
+
+/// Applies the impulses of the last substep again, which gets most of the way.
+fn warm_start(mut cs: Vec<Block>, mut st: Vec<Slot>) {
+    for i in 0..cs.len() {
+        let a = gather(st, cs[i].a)
+        let b = gather(st, cs[i].b)
+        let nx = physics.load(cs[i].nx)
+        let ny = physics.load(cs[i].ny)
+        let ma = physics.load(cs[i].ma)
+        let ia = physics.load(cs[i].ia)
+        let mb = physics.load(cs[i].mb)
+        let ib = physics.load(cs[i].ib)
+        for j in 0..2u64 {
+            let pn = physics.load(cs[i].p[j].normal)
+            let pt = physics.load(cs[i].p[j].tangent)
+            cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + pn)
+            let px = physics.plus(pn * nx, pt, ny)
+            let py = physics.minus(pn * ny, pt, nx)
+            a.r0 = physics.minus(a.r0, ma, px)
+            a.r1 = physics.minus(a.r1, ma, py)
+            a.r2 = physics.minus(a.r2, ia, physics.minus(physics.load(cs[i].p[j].ax) * py, physics.load(cs[i].p[j].ay), px))
+            b.r0 = physics.plus(b.r0, mb, px)
+            b.r1 = physics.plus(b.r1, mb, py)
+            b.r2 = physics.plus(b.r2, ib, physics.minus(physics.load(cs[i].p[j].bx) * py, physics.load(cs[i].p[j].by), px))
+        }
+        let roll = physics.load(cs[i].rolling_impulse)
+        a.r2 = a.r2 - ia * roll
+        b.r2 = b.r2 + ib * roll
+        scatter(mut st, cs[i].a, a)
+        scatter(mut st, cs[i].b, b)
+    }
+}
+
+/// The present gap of a point.
+@inline(always)
+fn gap_now(p: BlockPoint, a: physics.Rows, b: physics.Rows, nx: simd<f32, 8>, ny: simd<f32, 8>) -> simd<f32, 8> {
+    let ax = physics.load(p.ax)
+    let ay = physics.load(p.ay)
+    let bx = physics.load(p.bx)
+    let by = physics.load(p.by)
+    let x = (b.r4 - a.r4) + (physics.minus(b.r6 * bx, b.r7, by) - physics.minus(a.r6 * ax, a.r7, ay))
+    let y = (b.r5 - a.r5) + (physics.plus(b.r7 * bx, b.r6, by) - physics.plus(a.r7 * ax, a.r6, ay))
+    physics.plus(physics.plus(physics.load(p.gap), x, nx), y, ny)
+}
+
+/// Pushes overlapping bodies apart with a soft spring. No friction yet.
+fn push_apart(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32, max_push: f32) {
+    let zero = physics.wide(0.0)
+    let one = physics.wide(1.0)
+    let rate = physics.wide(inv_h)
+    let slowest = physics.wide(-max_push)
+    for i in 0..cs.len() {
+        let a = gather(st, cs[i].a)
+        let b = gather(st, cs[i].b)
+        let nx = physics.load(cs[i].nx)
+        let ny = physics.load(cs[i].ny)
+        let ma = physics.load(cs[i].ma)
+        let ia = physics.load(cs[i].ia)
+        let mb = physics.load(cs[i].mb)
+        let ib = physics.load(cs[i].ib)
+        let bias = physics.load(cs[i].bias)
+        let soft_mass = physics.load(cs[i].soft_mass)
+        let soft_impulse = physics.load(cs[i].soft_impulse)
+        // Both gaps come from the positions, which do not change here.
+        for j in 0..2u64 {
+            let s = gap_now(cs[i].p[j], a, b, nx, ny)
+            let push = physics.where_above(s, s * rate, (bias * s).max(slowest))
+            let m = physics.where_above(s, one, soft_mass)
+            let k = physics.where_above(s, zero, soft_impulse)
+            let na = physics.minus(physics.load(cs[i].p[j].ax) * ny, physics.load(cs[i].p[j].ay), nx)
+            let nb = physics.minus(physics.load(cs[i].p[j].bx) * ny, physics.load(cs[i].p[j].by), nx)
+            let vn = physics.plus(physics.plus(physics.minus(b.r2 * nb, a.r2, na), b.r1 - a.r1, ny), b.r0 - a.r0, nx)
+            let old = physics.load(cs[i].p[j].normal)
+            let new = physics.minus(physics.minus(old, k, old), physics.load(cs[i].p[j].normal_mass), physics.plus(push, m, vn)).max(zero)
+            let d = new - old
+            cs[i].p[j].normal = physics.store(new)
+            cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + d)
+            a.r0 = physics.minus(a.r0, ma * d, nx)
+            a.r1 = physics.minus(a.r1, ma * d, ny)
+            a.r2 = physics.minus(a.r2, ia * d, na)
+            b.r0 = physics.plus(b.r0, mb * d, nx)
+            b.r1 = physics.plus(b.r1, mb * d, ny)
+            b.r2 = physics.plus(b.r2, ib * d, nb)
+        }
+        scatter(mut st, cs[i].a, a)
+        scatter(mut st, cs[i].b, b)
+    }
+}
+
+/// Takes the speed that [[push_apart]] added out again and applies rolling resistance and friction.
+fn relax(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32) {
+    let zero = physics.wide(0.0)
+    let rate = physics.wide(inv_h)
+    for i in 0..cs.len() {
+        let a = gather(st, cs[i].a)
+        let b = gather(st, cs[i].b)
+        let nx = physics.load(cs[i].nx)
+        let ny = physics.load(cs[i].ny)
+        let ma = physics.load(cs[i].ma)
+        let ia = physics.load(cs[i].ia)
+        let mb = physics.load(cs[i].mb)
+        let ib = physics.load(cs[i].ib)
+        let sum = zero
+        for j in 0..2u64 {
+            let s = gap_now(cs[i].p[j], a, b, nx, ny)
+            let push = s.max(zero) * rate
+            let na = physics.minus(physics.load(cs[i].p[j].ax) * ny, physics.load(cs[i].p[j].ay), nx)
+            let nb = physics.minus(physics.load(cs[i].p[j].bx) * ny, physics.load(cs[i].p[j].by), nx)
+            let vn = physics.plus(physics.plus(physics.minus(b.r2 * nb, a.r2, na), b.r1 - a.r1, ny), b.r0 - a.r0, nx)
+            let old = physics.load(cs[i].p[j].normal)
+            let new = physics.minus(old, physics.load(cs[i].p[j].normal_mass), vn + push).max(zero)
+            let d = new - old
+            sum = sum + new
+            cs[i].p[j].normal = physics.store(new)
+            cs[i].p[j].total = physics.store(physics.load(cs[i].p[j].total) + d)
+            a.r0 = physics.minus(a.r0, ma * d, nx)
+            a.r1 = physics.minus(a.r1, ma * d, ny)
+            a.r2 = physics.minus(a.r2, ia * d, na)
+            b.r0 = physics.plus(b.r0, mb * d, nx)
+            b.r1 = physics.plus(b.r1, mb * d, ny)
+            b.r2 = physics.plus(b.r2, ib * d, nb)
+        }
+        let roll_old = physics.load(cs[i].rolling_impulse)
+        let roll_most = physics.load(cs[i].rolling) * sum
+        let roll = (roll_old - physics.load(cs[i].rolling_mass) * (b.r2 - a.r2)).min(roll_most).max(zero - roll_most)
+        cs[i].rolling_impulse = physics.store(roll)
+        a.r2 = a.r2 - ia * (roll - roll_old)
+        b.r2 = b.r2 + ib * (roll - roll_old)
+        let friction = physics.load(cs[i].friction)
+        let belt = physics.load(cs[i].belt)
+        for j in 0..2u64 {
+            // The tangent is the normal turned right: (ny, -nx).
+            let ta = zero - physics.plus(physics.load(cs[i].p[j].ax) * nx, physics.load(cs[i].p[j].ay), ny)
+            let tb = zero - physics.plus(physics.load(cs[i].p[j].bx) * nx, physics.load(cs[i].p[j].by), ny)
+            let vt = physics.plus(physics.minus(physics.minus(b.r2 * tb, a.r2, ta), b.r1 - a.r1, nx), b.r0 - a.r0, ny) - belt
+            let most = friction * physics.load(cs[i].p[j].normal)
+            let old = physics.load(cs[i].p[j].tangent)
+            let new = physics.minus(old, physics.load(cs[i].p[j].tangent_mass), vt).min(most).max(zero - most)
+            let d = new - old
+            cs[i].p[j].tangent = physics.store(new)
+            a.r0 = physics.minus(a.r0, ma * d, ny)
+            a.r1 = physics.plus(a.r1, ma * d, nx)
+            a.r2 = physics.minus(a.r2, ia * d, ta)
+            b.r0 = physics.plus(b.r0, mb * d, ny)
+            b.r1 = physics.minus(b.r1, mb * d, nx)
+            b.r2 = physics.plus(b.r2, ib * d, tb)
+        }
+        scatter(mut st, cs[i].a, a)
+        scatter(mut st, cs[i].b, b)
+    }
+}
+
+/// Lets bodies bounce, with no more impulse than their collision gave times the restitution, so
+/// that no energy appears.
+fn bounce(mut cs: Vec<Block>, mut st: Vec<Slot>, inv_h: f32, threshold: f32) {
+    let zero = physics.wide(0.0)
+    let rate = physics.wide(inv_h)
+    for i in 0..cs.len() {
+        let has_any = false
+        for r in cs[i].restitution {
+            if r > 0.0 { has_any = true }
+        }
+        if !has_any { continue }
+        let a = gather(st, cs[i].a)
+        let b = gather(st, cs[i].b)
+        let nx = physics.load(cs[i].nx)
+        let ny = physics.load(cs[i].ny)
+        let ma = physics.load(cs[i].ma)
+        let ia = physics.load(cs[i].ia)
+        let mb = physics.load(cs[i].mb)
+        let ib = physics.load(cs[i].ib)
+        let e = physics.load(cs[i].restitution)
+        for j in 0..2u64 {
+            let speed = physics.load(cs[i].p[j].speed)
+            let bounced = physics.load(cs[i].p[j].bounce)
+            let total = physics.load(cs[i].p[j].total)
+            let pressed = total - bounced
+            // Only points that came in fast and did press.
+            let is_armed = (e > zero) & (speed < physics.wide(-threshold)) & (pressed > zero)
+            let aim = std.simd.f32x8.select(is_armed, e * speed, gap_now(cs[i].p[j], a, b, nx, ny).max(zero) * rate)
+            let na = physics.minus(physics.load(cs[i].p[j].ax) * ny, physics.load(cs[i].p[j].ay), nx)
+            let nb = physics.minus(physics.load(cs[i].p[j].bx) * ny, physics.load(cs[i].p[j].by), nx)
+            let vn = physics.plus(physics.plus(physics.minus(b.r2 * nb, a.r2, na), b.r1 - a.r1, ny), b.r0 - a.r0, nx)
+            let mass = physics.load(cs[i].p[j].normal_mass)
+            let old = physics.load(cs[i].p[j].normal)
+            let d = (old - mass * (vn + aim)).max(zero) - old
+            let stop = (zero - mass * vn).max(zero).min(d.max(zero))
+            let allowed = (e * (pressed + stop) - bounced).max(zero)
+            d = std.simd.f32x8.select(is_armed, d.min(stop + allowed), d)
+            d = physics.where_above(e, d, zero)
+            cs[i].p[j].normal = physics.store(old + d)
+            cs[i].p[j].total = physics.store(total + d)
+            cs[i].p[j].bounce = physics.store(physics.where_above(e, bounced + d - stop, bounced))
+            a.r0 = physics.minus(a.r0, ma * d, nx)
+            a.r1 = physics.minus(a.r1, ma * d, ny)
+            a.r2 = physics.minus(a.r2, ia * d, na)
+            b.r0 = physics.plus(b.r0, mb * d, nx)
+            b.r1 = physics.plus(b.r1, mb * d, ny)
+            b.r2 = physics.plus(b.r2, ib * d, nb)
+        }
+        scatter(mut st, cs[i].a, a)
+        scatter(mut st, cs[i].b, b)
+    }
+}

@@ -1,0 +1,132 @@
+namespace bench
+
+const TICK: f32 = 1.0 / 60.0
+
+struct Ray2 { from: math.Vec2, to: math.Vec2 }
+
+fn run2(move words: Vec<f32>, steps: u64, every: u64) -> str {
+    let t = Tape { words: move words, at: 0 }
+    let def = physics2.WorldDef { gravity: t.v2() }
+    def.substeps = t.next().to_u32()
+    def.can_sleep = t.next() > 0.0
+    let w = physics2.World.new(def)
+    let bodies: Vec<physics.BodyId> = []
+    let rays: Vec<Ray2> = []
+    while t.has_more() {
+        let op = t.next().to_u32()
+        if op == 0 {
+            let kind = t.next()
+            let d = physics2.BodyDef { kind: if kind == 0.0 { .Static } else if kind == 1.0 { .Kinematic } else { .Dynamic } }
+            d.pose.p = t.v2()
+            let c = t.next()
+            d.pose.q = physics2.Rot.facing(math.Vec2 { x: c, y: t.next() })
+            d.velocity = t.v2()
+            d.spin = t.next()
+            d.is_bullet = t.next() > 0.0
+            bodies.push((try w.add_body(d)).ok() ?? physics.BodyId.NONE)
+        } else if op <= 5 {
+            let d = physics2.ShapeDef { touch_events: false }
+            d.surface.friction = t.next()
+            d.surface.restitution = t.next()
+            d.density = t.next()
+            d.filter.category = t.next().to_u64()
+            d.filter.mask = t.next().to_u64()
+            let s = match op {
+                1 => {
+                    let c = t.v2()
+                    physics2.Shape.Circle { center: c, radius: t.next() }
+                }
+                2 => {
+                    let a = t.v2()
+                    let b = t.v2()
+                    physics2.capsule(a, b, t.next())
+                }
+                3 => {
+                    let half = t.v2()
+                    let p = t.v2()
+                    let c = t.next()
+                    let q = physics2.Rot.facing(math.Vec2 { x: c, y: t.next() })
+                    physics2.box_at(half.x, half.y, physics2.Pose { p: p, q: q }, t.next())
+                }
+                4 => {
+                    let r = t.next()
+                    let n = t.next().to_u64()
+                    let points: Vec<math.Vec2> = []
+                    for _ in 0..n { points.push(t.v2()) }
+                    (try physics2.rounded_polygon(points, r)).ok() ?? physics2.circle(0.1)
+                }
+                _ => {
+                    let a = t.v2()
+                    physics2.segment(a, t.v2())
+                }
+            }
+            let _ = (try w.add_shape(bodies[bodies.len() - 1], s, d)).ok()
+        } else if op == 6 {
+            let kind = t.next()
+            let d = physics2.JointDef {
+                kind: if kind == 0.0 { .Hinge } else if kind == 1.0 { .Distance } else if kind == 2.0 { .Slider } else { .Weld }
+                a: bodies[t.next().to_u64()], b: bodies[t.next().to_u64()],
+            }
+            d.at_a.p = t.v2()
+            d.at_a.q = physics2.Rot.new(t.next())
+            d.at_b.p = t.v2()
+            d.at_b.q = physics2.Rot.new(t.next())
+            d.collide = t.next() > 0.0
+            d.length = t.next()
+            let has_limits = t.next() > 0.0
+            let l = physics2.Limits { low: t.next(), high: t.next() }
+            if has_limits { d.limits = .Some(l) }
+            let has_motor = t.next() > 0.0
+            let m = physics2.Motor { speed: t.next(), max: t.next() }
+            if has_motor { d.motor = .Some(m) }
+            let has_spring = t.next() > 0.0
+            let s = physics2.Spring { hertz: t.next(), damping: t.next(), target: t.next() }
+            if has_spring { d.spring = .Some(s) }
+            let _ = (try w.add_joint(d)).ok()
+        } else {
+            let a = t.v2()
+            rays.push(Ray2 { from: a, to: t.v2() })
+        }
+    }
+    let out = ""
+    if every > 0 {
+        for k in 0..steps + 1 {
+            if k % every == 0 {
+                let c = w.counts()
+                out = "${out}s ${k} ${c.awake_bodies} ${c.contacts} ${c.touching}\n"
+                for b in bodies {
+                    if w.body(b) is .Some(v) { out = "${out}${v.pose.p.x} ${v.pose.p.y} ${v.pose.q.c} ${v.pose.q.s} ${v.velocity.x} ${v.velocity.y} ${v.spin}\n" }
+                }
+            }
+            if k < steps { let _ = w.step(TICK) }
+        }
+        for r in rays {
+            match w.ray_cast(r.from, r.to, physics.Lens {}) {
+                .Some(h) => { out = "${out}r ${h.fraction} ${h.normal.x} ${h.normal.y}\n" }
+                .None => { out = "${out}r -1 0 0\n" }
+            }
+        }
+        return out
+    }
+    let ns: Vec<u64> = Vec.filled(steps, 0)
+    let allocs: u64 = 0
+    for k in 0..steps {
+        if k == steps / 2 { allocs = std.perf.heap_allocs() }
+        let t0 = std.perf.now_ns()
+        let _ = w.step(TICK)
+        ns[k] = std.perf.now_ns() - t0
+    }
+    allocs = std.perf.heap_allocs() - allocs
+    let c = w.counts()
+    out = "${times(move ns)} bodies ${c.bodies} awake ${c.awake_bodies} contacts ${c.contacts} touching ${c.touching} joints ${c.joints} recycled ${c.recycled} overflow ${c.overflow} bytes ${w.bytes()} allocs ${allocs}"
+    if rays.len() > 0 {
+        let hits: u64 = 0
+        let t0 = std.perf.now_ns()
+        for _ in 0..10u64 {
+            for r in rays { if !(w.ray_cast(r.from, r.to, physics.Lens {}) is .None) { hits += 1 } }
+        }
+        let each = (std.perf.now_ns() - t0).to_f64() / (rays.len() * 10).to_f64()
+        out = "${out} ray_ns ${each} hits ${hits / 10}"
+    }
+    "${out}\n"
+}

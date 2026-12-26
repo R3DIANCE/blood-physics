@@ -1,0 +1,604 @@
+/// `Tree`: a binary tree of bounding boxes, for finding what is near something.
+/// Insertion, rotation and the partial rebuild follow Box2D by Erin Catto (MIT); see THIRD_PARTY.md.
+namespace physics
+
+/// A box the tree can hold, in any number of dimensions.
+pub trait Bounds {
+    fn union(a: Self, b: Self) -> Self;
+    /// The perimeter or surface, which is what a query's chance to enter the box grows with.
+    fn cost(a: Self) -> f32;
+    fn overlaps(a: Self, b: Self) -> bool;
+    /// Whether `b` lies inside `a`.
+    fn contains(a: Self, b: Self) -> bool;
+    /// The centre along `axis`, doubled.
+    fn middle(a: Self, axis: u32) -> f32;
+    fn axes(a: Self) -> u32;
+}
+
+@derive(Copy)
+pub struct TreeNode<B> {
+    pub bounds: B
+    /// The parent, or the next free node.
+    pub parent: u32
+    /// The first child, or `NONE` for a leaf.
+    pub left: u32
+    /// The second child, or a leaf's value.
+    pub right: u32
+    /// 0 for a leaf. The top bit says that something below has outgrown its place, the next one that
+    /// a leaf here or below has a new box, so that its neighbours are to be looked for.
+    pub height: u32
+}
+
+priv const MOVED: u32 = 0x8000_0000
+priv const FRESH: u32 = 0x4000_0000
+priv const FLAGS: u32 = 0xC000_0000
+
+pub struct Tree<B> {
+    pub nodes: Vec<TreeNode<B>>
+    pub root: u32
+    priv free: u32
+    priv leaves: u64
+    /// Calls of `enlarge` since the last `rebuild`.
+    priv grown: u64
+    // Scratch for `rebuild`, kept so that it allocates once.
+    priv items: Vec<Item<B>>
+    priv work: Vec<Range>
+}
+
+/// A leaf or subtree to be arranged, with its box, so that splitting reads memory in order.
+@derive(Copy)
+priv struct Item<B> { bounds: B, node: u32 }
+
+@derive(Copy)
+priv struct Range {
+    from: u32
+    to: u32
+    parent: u32
+    is_left: bool
+}
+
+pub fn Tree.new<B>() -> Tree<B> {
+    Tree<B> { nodes: [], root: NONE, free: NONE, leaves: 0, grown: 0, items: [], work: [] }
+}
+
+@inline
+pub fn Tree.len<B>(t: Tree<B>) -> u64 { t.leaves }
+
+@inline
+pub fn Tree.height<B>(t: Tree<B>) -> u64 {
+    if t.root == NONE { 0 } else { (t.nodes[t.root].height & ~FLAGS).to_u64() }
+}
+
+@inline
+pub fn TreeNode.is_leaf<B>(n: TreeNode<B>) -> bool { n.left == NONE }
+
+priv fn Tree.make<B: Copy>(mut t: Tree<B>, bounds: B, left: u32, right: u32, height: u32) -> u32 {
+    let node = TreeNode<B> { bounds: bounds, parent: NONE, left: left, right: right, height: height }
+    if t.free != NONE {
+        let i = t.free
+        t.free = t.nodes[i].parent
+        t.nodes[i] = node
+        return i
+    }
+    t.nodes.push(node)
+    (t.nodes.len() - 1).to_u32()
+}
+
+@inline
+priv fn Tree.drop_node<B>(mut t: Tree<B>, i: u32) {
+    t.nodes[i].parent = t.free
+    t.free = i
+}
+
+/// Adds a leaf and returns its node, which stays the same until it is removed.
+pub fn Tree.insert<B: Bounds + Copy>(mut t: Tree<B>, bounds: B, value: u32) -> u32 {
+    let leaf = t.make(bounds, NONE, value, FRESH)
+    t.leaves += 1
+    t.attach(leaf)
+    leaf
+}
+
+/// Removes a leaf that [[Tree.insert]] returned.
+pub fn Tree.remove<B: Bounds + Copy>(mut t: Tree<B>, leaf: u32) {
+    t.detach(leaf)
+    t.drop_node(leaf)
+    t.leaves -= 1
+}
+
+/// Gives a leaf a new box and looks for its best place again.
+pub fn Tree.reinsert<B: Bounds + Copy>(mut t: Tree<B>, leaf: u32, bounds: B) {
+    t.detach(leaf)
+    t.nodes[leaf].bounds = bounds
+    t.nodes[leaf].height = FRESH
+    t.attach(leaf)
+}
+
+/// Gives a leaf a new box where it is and grows the boxes above it. Cheap, but the tree gets worse
+/// until [[Tree.rebuild]].
+@inline
+pub fn Tree.enlarge<B: Bounds + Copy>(mut t: Tree<B>, leaf: u32, bounds: B) {
+    t.nodes[leaf].bounds = bounds
+    t.nodes[leaf].height = FRESH
+    t.grown += 1
+    let i = t.nodes[leaf].parent
+    while i != NONE {
+        let n = t.nodes[i]
+        let fits = Bounds.contains<B>(n.bounds, bounds)
+        if fits && (n.height & FLAGS) == FLAGS { break }
+        let parent = n.parent
+        if !fits { t.nodes[i].bounds = Bounds.union<B>(t.nodes[i].bounds, bounds) }
+        t.nodes[i].height = t.nodes[i].height | FLAGS
+        i = parent
+    }
+}
+
+/// Has the neighbours of a leaf looked for again although its box is the same.
+pub fn Tree.refresh<B>(mut t: Tree<B>, leaf: u32) {
+    let i = leaf
+    while i != NONE && (t.nodes[i].height & FRESH) == 0 {
+        t.nodes[i].height = t.nodes[i].height | FRESH
+        i = t.nodes[i].parent
+    }
+}
+
+/// Whether some leaf got a new box since [[Tree.settle]].
+@inline
+pub fn Tree.is_fresh<B>(t: Tree<B>) -> bool { t.root != NONE && (t.nodes[t.root].height & FRESH) != 0 }
+
+/// Two nodes still to be compared. A node with itself stands for all pairs below it.
+@derive(Copy)
+pub struct Duo { a: u32, b: u32 }
+
+/// Appends the pairs of leaves with overlapping boxes of which one is fresh, each once, as keys for
+/// [[Pairs]]. Walking the tree against itself costs far less than one query per leaf. The idea is
+/// that of Box2D 3.2 by Erin Catto.
+pub fn Tree.self_pairs<B: Bounds + Copy>(t: Tree<B>, mut work: Vec<Duo>, mut out: Vec<u64>) {
+    if !t.is_fresh() { return }
+    work.clear()
+    work.push(Duo { a: t.root, b: t.root })
+    while work.len() > 0 {
+        let top = work.len() - 1
+        let d = work[top]
+        work.truncate(top)
+        let a = t.nodes[d.a]
+        if a.left == NONE { continue }
+        if (t.nodes[a.left].height & FRESH) != 0 { work.push(Duo { a: a.left, b: a.left }) }
+        if (t.nodes[a.right].height & FRESH) != 0 { work.push(Duo { a: a.right, b: a.right }) }
+        t.duos(t, a.left, a.right, mut work, mut out)
+    }
+}
+
+/// Appends the overlapping pairs of a leaf of `t` and one of `o`, of which one is fresh.
+pub fn Tree.cross_pairs<B: Bounds + Copy>(t: Tree<B>, o: Tree<B>, mut work: Vec<Duo>, mut out: Vec<u64>) {
+    if t.root == NONE || o.root == NONE { return }
+    work.clear()
+    t.duos(o, t.root, o.root, mut work, mut out)
+}
+
+/// The pairs between the subtrees `a` of `t` and `b` of `o`. Uses `work` above what is there.
+priv fn Tree.duos<B: Bounds + Copy>(t: Tree<B>, o: Tree<B>, a: u32, b: u32, mut work: Vec<Duo>, mut out: Vec<u64>) {
+    let ground = work.len()
+    let d = Duo { a: a, b: b }
+    loop {
+        let x = t.nodes[d.a]
+        let y = o.nodes[d.b]
+        if ((x.height | y.height) & FRESH) != 0 && Bounds.overlaps<B>(x.bounds, y.bounds) {
+            if x.left == NONE && y.left == NONE {
+                out.push(Pairs.key(x.right, y.right))
+            } else if y.left == NONE || (x.left != NONE && (x.height & ~FLAGS) >= (y.height & ~FLAGS)) {
+                work.push(Duo { a: x.right, b: d.b })
+                d = Duo { a: x.left, b: d.b }
+                continue
+            } else {
+                work.push(Duo { a: d.a, b: y.right })
+                d = Duo { a: d.a, b: y.left }
+                continue
+            }
+        }
+        if work.len() == ground { break }
+        d = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+    }
+}
+
+/// Forgets which leaves are fresh.
+pub fn Tree.settle<B>(mut t: Tree<B>, mut work: Vec<Duo>) {
+    if !t.is_fresh() { return }
+    work.clear()
+    work.push(Duo { a: t.root, b: 0 })
+    while work.len() > 0 {
+        let i = work[work.len() - 1].a
+        work.truncate(work.len() - 1)
+        if (t.nodes[i].height & FRESH) == 0 { continue }
+        t.nodes[i].height = t.nodes[i].height & ~FRESH
+        if t.nodes[i].left != NONE {
+            work.push(Duo { a: t.nodes[i].left, b: 0 })
+            work.push(Duo { a: t.nodes[i].right, b: 0 })
+        }
+    }
+}
+
+/// The cheapest place to add `d`, by surface area, descending greedily.
+priv fn Tree.best_sibling<B: Bounds + Copy>(t: Tree<B>, d: B) -> u32 {
+    let area_d = Bounds.cost<B>(d)
+    let i = t.root
+    let area = Bounds.cost<B>(t.nodes[i].bounds)
+    let direct = Bounds.cost<B>(Bounds.union<B>(t.nodes[i].bounds, d))
+    let inherited: f32 = 0.0
+    let best = i
+    let best_cost = direct
+    while t.nodes[i].left != NONE {
+        let c1 = t.nodes[i].left
+        let c2 = t.nodes[i].right
+        let cost = direct + inherited
+        if cost < best_cost {
+            best = i
+            best_cost = cost
+        }
+        inherited += direct - area
+        let direct1 = Bounds.cost<B>(Bounds.union<B>(t.nodes[c1].bounds, d))
+        let direct2 = Bounds.cost<B>(Bounds.union<B>(t.nodes[c2].bounds, d))
+        let area1: f32 = 0.0
+        let area2: f32 = 0.0
+        let lower1 = std.f32.MAX
+        let lower2 = std.f32.MAX
+        if t.nodes[c1].left == NONE {
+            if direct1 + inherited < best_cost { best = c1; best_cost = direct1 + inherited }
+        } else {
+            area1 = Bounds.cost<B>(t.nodes[c1].bounds)
+            lower1 = inherited + direct1 + least(area_d - area1, 0.0)
+        }
+        if t.nodes[c2].left == NONE {
+            if direct2 + inherited < best_cost { best = c2; best_cost = direct2 + inherited }
+        } else {
+            area2 = Bounds.cost<B>(t.nodes[c2].bounds)
+            lower2 = inherited + direct2 + least(area_d - area2, 0.0)
+        }
+        if best_cost <= lower1 && best_cost <= lower2 { break }
+        if lower1 == std.f32.MAX && lower2 == std.f32.MAX { break }
+        if lower1 == lower2 {
+            // Nothing to choose by size: go where the centre is nearer.
+            lower1 = off<B>(t.nodes[c1].bounds, d)
+            lower2 = off<B>(t.nodes[c2].bounds, d)
+        }
+        if lower1 < lower2 && t.nodes[c1].left != NONE {
+            i = c1
+            area = area1
+            direct = direct1
+        } else if t.nodes[c2].left != NONE {
+            i = c2
+            area = area2
+            direct = direct2
+        } else {
+            i = c1
+            area = area1
+            direct = direct1
+        }
+    }
+    best
+}
+
+/// The distance between two centres, squared, on a scale of its own.
+priv fn off<B: Bounds + Copy>(a: B, b: B) -> f32 {
+    let sum: f32 = 0.0
+    for axis in 0..Bounds.axes<B>(a) {
+        let d = Bounds.middle<B>(a, axis) - Bounds.middle<B>(b, axis)
+        sum += d * d
+    }
+    sum
+}
+
+priv fn Tree.attach<B: Bounds + Copy>(mut t: Tree<B>, leaf: u32) {
+    if t.root == NONE {
+        t.root = leaf
+        t.nodes[leaf].parent = NONE
+        return
+    }
+    let bounds = t.nodes[leaf].bounds
+    let sibling = t.best_sibling(bounds)
+    let old = t.nodes[sibling].parent
+    let both = Bounds.union<B>(bounds, t.nodes[sibling].bounds)
+    let up = t.make(both, sibling, leaf, (t.nodes[sibling].height + 1) | FRESH)
+    t.nodes[up].parent = old
+    t.nodes[sibling].parent = up
+    t.nodes[leaf].parent = up
+    if old == NONE {
+        t.root = up
+    } else if t.nodes[old].left == sibling {
+        t.nodes[old].left = up
+    } else {
+        t.nodes[old].right = up
+    }
+    t.repair(old, true)
+}
+
+priv fn Tree.detach<B: Bounds + Copy>(mut t: Tree<B>, leaf: u32) {
+    if leaf == t.root {
+        t.root = NONE
+        return
+    }
+    let parent = t.nodes[leaf].parent
+    let grand = t.nodes[parent].parent
+    let sibling = if t.nodes[parent].left == leaf { t.nodes[parent].right } else { t.nodes[parent].left }
+    t.nodes[sibling].parent = grand
+    t.drop_node(parent)
+    if grand == NONE {
+        t.root = sibling
+        return
+    }
+    if t.nodes[grand].left == parent { t.nodes[grand].left = sibling } else { t.nodes[grand].right = sibling }
+    t.repair(grand, false)
+}
+
+/// Works out the boxes and heights from `from` up to the root again.
+priv fn Tree.repair<B: Bounds + Copy>(mut t: Tree<B>, from: u32, rotate: bool) {
+    let i = from
+    while i != NONE {
+        t.fit(i)
+        if rotate { t.rotate(i) }
+        i = t.nodes[i].parent
+    }
+}
+
+@inline
+priv fn Tree.fit<B: Bounds + Copy>(mut t: Tree<B>, i: u32) {
+    let l = t.nodes[i].left
+    let r = t.nodes[i].right
+    t.nodes[i].bounds = Bounds.union<B>(t.nodes[l].bounds, t.nodes[r].bounds)
+    let hl = t.nodes[l].height
+    let hr = t.nodes[r].height
+    let hi = if (hl & ~FLAGS) > (hr & ~FLAGS) { hl & ~FLAGS } else { hr & ~FLAGS }
+    t.nodes[i].height = (hi + 1) | ((hl | hr | t.nodes[i].height) & FLAGS)
+}
+
+/// Swaps a child of `a` with a grandchild on the other side when that makes the tree smaller.
+priv fn Tree.rotate<B: Bounds + Copy>(mut t: Tree<B>, a: u32) {
+    if (t.nodes[a].height & ~FLAGS) < 2 { return }
+    let b = t.nodes[a].left
+    let c = t.nodes[a].right
+    let gain: f32 = 0.0
+    // The child that goes down, the grandchild that comes up, and the node they change under.
+    let down = NONE
+    let up = NONE
+    let under = NONE
+    if t.nodes[c].left != NONE {
+        let f = t.nodes[c].left
+        let g = t.nodes[c].right
+        let now = Bounds.cost<B>(t.nodes[c].bounds)
+        let with_g = now - Bounds.cost<B>(Bounds.union<B>(t.nodes[b].bounds, t.nodes[g].bounds))
+        let with_f = now - Bounds.cost<B>(Bounds.union<B>(t.nodes[b].bounds, t.nodes[f].bounds))
+        if with_g > gain { gain = with_g; down = b; up = f; under = c }
+        if with_f > gain { gain = with_f; down = b; up = g; under = c }
+    }
+    if t.nodes[b].left != NONE {
+        let d = t.nodes[b].left
+        let e = t.nodes[b].right
+        let now = Bounds.cost<B>(t.nodes[b].bounds)
+        let with_e = now - Bounds.cost<B>(Bounds.union<B>(t.nodes[c].bounds, t.nodes[e].bounds))
+        let with_d = now - Bounds.cost<B>(Bounds.union<B>(t.nodes[c].bounds, t.nodes[d].bounds))
+        if with_e > gain { gain = with_e; down = c; up = d; under = b }
+        if with_d > gain { gain = with_d; down = c; up = e; under = b }
+    }
+    if under == NONE { return }
+    if t.nodes[a].left == down { t.nodes[a].left = up } else { t.nodes[a].right = up }
+    if t.nodes[under].left == up { t.nodes[under].left = down } else { t.nodes[under].right = down }
+    t.nodes[up].parent = a
+    t.nodes[down].parent = under
+    t.fit(under)
+    t.fit(a)
+}
+
+/// Rebuilds once boxes have grown four times as often as there are leaves. Rebuilding after every
+/// step costs more than it saves: with 5,000 falling boxes 0.41 ms against 0.08 ms, while finding
+/// the pairs in the looser tree takes 0.04 ms more.
+pub fn Tree.tidy<B: Bounds + Copy>(mut t: Tree<B>) {
+    if t.grown / 4 >= t.leaves { let _ = t.rebuild() }
+}
+
+/// Rebuilds the part of the tree that [[Tree.enlarge]] has touched, top down. Subtrees in which
+/// nothing moved are kept whole. Returns how many leaves and subtrees were arranged again.
+pub fn Tree.rebuild<B: Bounds + Copy>(mut t: Tree<B>) -> u64 {
+    if t.root == NONE || (t.nodes[t.root].height & MOVED) == 0 { return 0 }
+    t.grown = 0
+    t.items.clear()
+    t.work.clear()
+    t.work.push(Range { from: t.root, to: 0, parent: NONE, is_left: false })
+    while t.work.len() > 0 {
+        let top = t.work.len() - 1
+        let i = t.work[top].from
+        t.work.truncate(top)
+        if t.nodes[i].left == NONE || (t.nodes[i].height & MOVED) == 0 {
+            let bounds = t.nodes[i].bounds
+            t.items.push(Item<B> { bounds: bounds, node: i })
+        } else {
+            t.work.push(Range { from: t.nodes[i].right, to: 0, parent: NONE, is_left: false })
+            t.work.push(Range { from: t.nodes[i].left, to: 0, parent: NONE, is_left: false })
+            t.drop_node(i)
+        }
+    }
+    let n = t.items.len()
+    t.work.push(Range { from: 0, to: n.to_u32(), parent: NONE, is_left: false })
+    // Parents are made before their children, so walking the list of new nodes backwards fits them.
+    while t.work.len() > 0 {
+        let top = t.work.len() - 1
+        let r = t.work[top]
+        t.work.truncate(top)
+        let node = NONE
+        if r.to - r.from == 1 {
+            node = t.items[r.from].node
+        } else {
+            let (mid, bounds) = t.split(r.from, r.to)
+            node = t.make(bounds, NONE, NONE, 0)
+            t.work.push(Range { from: mid, to: r.to, parent: node, is_left: false })
+            t.work.push(Range { from: r.from, to: mid, parent: node, is_left: true })
+        }
+        t.nodes[node].parent = r.parent
+        if r.parent == NONE {
+            t.root = node
+        } else if r.is_left {
+            t.nodes[r.parent].left = node
+        } else {
+            t.nodes[r.parent].right = node
+        }
+        // The last item of a subtree closes every parent it completes.
+        if r.to - r.from == 1 && !r.is_left {
+            let up = r.parent
+            while up != NONE {
+                let hl = t.nodes[t.nodes[up].left].height
+                let hr = t.nodes[t.nodes[up].right].height
+                t.nodes[up].height = ((if (hl & ~FLAGS) > (hr & ~FLAGS) { hl & ~FLAGS } else { hr & ~FLAGS }) + 1) | ((hl | hr) & FRESH)
+                let above = t.nodes[up].parent
+                if above == NONE || t.nodes[above].right != up { break }
+                up = above
+            }
+        }
+    }
+    n
+}
+
+/// Splits `items[from..to]` at the middle of the widest spread of centres. Returns where the second
+/// half starts and the box around all of them.
+priv fn Tree.split<B: Bounds + Copy>(mut t: Tree<B>, from: u32, to: u32) -> (u32, B) {
+    let all = t.items[from].bounds
+    let axes = Bounds.axes<B>(all)
+    let lo: [f32; 4] = [std.f32.MAX; 4]
+    let hi: [f32; 4] = [-std.f32.MAX; 4]
+    for k in from..to {
+        let b = t.items[k].bounds
+        all = Bounds.union<B>(all, b)
+        for axis in 0..axes {
+            let m = Bounds.middle<B>(b, axis)
+            lo[axis] = least(lo[axis], m)
+            hi[axis] = most(hi[axis], m)
+        }
+    }
+    let axis: u32 = 0
+    for k in 1..axes {
+        if hi[k] - lo[k] > hi[axis] - lo[axis] { axis = k }
+    }
+    let at = 0.5 * (lo[axis] + hi[axis])
+    let i = from
+    let j = to
+    while i < j {
+        if Bounds.middle<B>(t.items[i].bounds, axis) < at {
+            i += 1
+        } else {
+            j -= 1
+            t.items.swap(i.to_u64(), j.to_u64())
+        }
+    }
+    // Keep it balanced enough: a lopsided split falls back to equal halves.
+    let n = to - from
+    if i - from < n / 16 + 1 || to - i < n / 16 + 1 { i = from + n / 2 }
+    (i, all)
+}
+
+/// Visits nodes from the root down. Take one with `next`, look at its bounds, and `open` it to go
+/// on to its children. Borrows nothing between the calls.
+pub struct Walk {
+    priv stack: [u32; 96]
+    priv n: u64
+    /// Nodes that did not fit in the fixed part. Empty in any tree of sane height.
+    priv more: Vec<u32>
+}
+
+@inline
+pub fn Walk.new<B>(t: Tree<B>) -> Walk {
+    let w = Walk { stack: [0; 96], n: 0, more: [] }
+    if t.root != NONE { w.push(t.root) }
+    w
+}
+
+/// Starts again at the root of `t`.
+@inline
+pub fn Walk.restart<B>(mut w: Walk, t: Tree<B>) {
+    w.n = 0
+    if t.root != NONE { w.push(t.root) }
+}
+
+@inline
+priv fn Walk.push(mut w: Walk, i: u32) {
+    if w.n < 96 { w.stack[w.n] = i } else { w.more.push(i) }
+    w.n += 1
+}
+
+/// The next node, or `NONE`.
+@inline
+pub fn Walk.next(mut w: Walk) -> u32 {
+    if w.n == 0 { return NONE }
+    w.n -= 1
+    if w.n < 96 { return w.stack[w.n] }
+    let i = w.more[w.n - 96]
+    w.more.truncate(w.n - 96)
+    i
+}
+
+/// Goes on to the children of `node` later, `right` last.
+@inline
+pub fn Walk.open(mut w: Walk, first: u32, last: u32) {
+    w.push(last)
+    w.push(first)
+}
+
+/// Appends the value of every leaf whose box overlaps `bounds`.
+pub fn Tree.query<B: Bounds + Copy>(t: Tree<B>, bounds: B, mut out: Vec<u32>) {
+    let w = Walk.new(t)
+    let i = w.next()
+    while i != NONE {
+        let n = t.nodes[i]
+        if Bounds.overlaps<B>(n.bounds, bounds) {
+            if n.left == NONE { out.push(n.right) } else { w.open(n.left, n.right) }
+        }
+        i = w.next()
+    }
+}
+
+/// Checks links, boxes and heights, for tests. Returns the number of leaves reached.
+pub fn Tree.check<B: Bounds + Copy>(t: Tree<B>) -> u64 {
+    if t.root == NONE { return 0 }
+    assert t.nodes[t.root].parent == NONE
+    let seen: u64 = 0
+    let stack: Vec<u32> = [t.root]
+    while stack.len() > 0 {
+        let i = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let n = t.nodes[i]
+        if n.left == NONE {
+            seen += 1
+            assert (n.height & ~FLAGS) == 0
+            continue
+        }
+        let l = t.nodes[n.left]
+        let r = t.nodes[n.right]
+        assert l.parent == i && r.parent == i
+        assert Bounds.contains<B>(n.bounds, l.bounds) && Bounds.contains<B>(n.bounds, r.bounds)
+        let hl = l.height & ~FLAGS
+        let hr = r.height & ~FLAGS
+        assert (n.height & FRESH) != 0 || ((l.height | r.height) & FRESH) == 0
+        assert (n.height & ~FLAGS) == (if hl > hr { hl } else { hr }) + 1
+        stack.push(n.left)
+        stack.push(n.right)
+    }
+    seen
+}
+
+/// The summed cost of all inner boxes over that of the root: lower means faster queries.
+pub fn Tree.area_ratio<B: Bounds + Copy>(t: Tree<B>) -> f32 {
+    if t.root == NONE { return 0.0 }
+    let sum: f32 = 0.0
+    let stack: Vec<u32> = [t.root]
+    while stack.len() > 0 {
+        let i = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if t.nodes[i].left != NONE {
+            sum += Bounds.cost<B>(t.nodes[i].bounds)
+            stack.push(t.nodes[i].left)
+            stack.push(t.nodes[i].right)
+        }
+    }
+    sum / Bounds.cost<B>(t.nodes[t.root].bounds)
+}
+
+pub fn Tree.bytes<B>(t: Tree<B>) -> u64 {
+    t.nodes.cap() * std.mem.size_of<TreeNode<B>>() + t.items.cap() * std.mem.size_of<Item<B>>() + t.work.cap() * 16
+}

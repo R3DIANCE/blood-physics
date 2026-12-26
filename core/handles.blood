@@ -1,0 +1,110 @@
+/// Handles: a slot number and the generation that slot had when the handle was given out. A slot's
+/// generation changes when its owner is destroyed, so an old handle never reaches a new owner.
+namespace physics
+
+/// "No index", for lists that are linked by slot number.
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// Why a world refused something.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// The body, shape or joint was destroyed, or the handle was never given out.
+    Stale
+    /// A number is NaN, infinite or outside the range its field allows.
+    BadNumber
+    /// The shape has no usable size: too small, flat, not convex or with too many points.
+    BadShape
+    /// The world is full: 1,048,576 of a kind.
+    Full
+}
+
+/// A body in a world. 8 bytes.
+@derive(Copy, Eq, Hash, Show)
+pub struct BodyId {
+    priv slot: u32 = 0xFFFF_FFFF
+    priv gen: u32 = 0
+}
+
+/// A shape on a body. 8 bytes.
+@derive(Copy, Eq, Hash, Show)
+pub struct ShapeId {
+    priv slot: u32 = 0xFFFF_FFFF
+    priv gen: u32 = 0
+}
+
+/// A joint between two bodies. 8 bytes.
+@derive(Copy, Eq, Hash, Show)
+pub struct JointId {
+    priv slot: u32 = 0xFFFF_FFFF
+    priv gen: u32 = 0
+}
+
+/// The slot number, below the number of bodies the world has ever held at once.
+@inline
+pub fn BodyId.index(h: BodyId) -> u32 { h.slot }
+@inline
+pub fn ShapeId.index(h: ShapeId) -> u32 { h.slot }
+@inline
+pub fn JointId.index(h: JointId) -> u32 { h.slot }
+
+/// For the worlds built on this package: the handle of a live slot.
+@inline
+pub fn BodyId.of(s: Slots, i: u32) -> BodyId { BodyId { slot: i, gen: s.gens[i] } }
+@inline
+pub fn ShapeId.of(s: Slots, i: u32) -> ShapeId { ShapeId { slot: i, gen: s.gens[i] } }
+@inline
+pub fn JointId.of(s: Slots, i: u32) -> JointId { JointId { slot: i, gen: s.gens[i] } }
+
+@inline
+pub fn BodyId.is_live(h: BodyId, s: Slots) -> bool { h.slot < s.gens.len() && s.gens[h.slot] == h.gen }
+@inline
+pub fn ShapeId.is_live(h: ShapeId, s: Slots) -> bool { h.slot < s.gens.len() && s.gens[h.slot] == h.gen }
+@inline
+pub fn JointId.is_live(h: JointId, s: Slots) -> bool { h.slot < s.gens.len() && s.gens[h.slot] == h.gen }
+
+/// The most slots of one kind.
+pub const MAX_SLOTS: u64 = 1_048_576
+
+/// Hands out slot numbers and takes them back. The last one freed is the next one used.
+pub struct Slots {
+    /// Odd while the slot is in use, even while it is free.
+    pub gens: Vec<u32>
+    pub free: Vec<u32>
+}
+
+pub fn Slots.new() -> Slots { Slots { gens: [], free: [] } }
+
+/// How many slots are in use.
+@inline
+pub fn Slots.live(s: Slots) -> u64 { s.gens.len() - s.free.len() }
+
+/// How many slots exist, in use or not.
+@inline
+pub fn Slots.len(s: Slots) -> u64 { s.gens.len() }
+
+@inline
+pub fn Slots.is_used(s: Slots, i: u32) -> bool { (s.gens[i] & 1) == 1 }
+
+/// Takes a slot. When the answer equals the old `len()`, it is a new one at the end.
+pub fn Slots.take(mut s: Slots) -> u32 {
+    let n = s.free.len()
+    if n > 0 {
+        let i = s.free[n - 1]
+        s.free.truncate(n - 1)
+        s.gens[i] = s.gens[i] | 1
+        return i
+    }
+    s.gens.push(1)
+    (s.gens.len() - 1).to_u32()
+}
+
+/// Gives slot `i` back. Every handle to it goes stale.
+pub fn Slots.give(mut s: Slots, i: u32) {
+    s.gens[i] = s.gens[i].wrapping_add(1)
+    s.free.push(i)
+}
+
+/// Handles that name nothing.
+pub const BodyId.NONE: BodyId = BodyId { slot: 0xFFFF_FFFF, gen: 0 }
+pub const ShapeId.NONE: ShapeId = ShapeId { slot: 0xFFFF_FFFF, gen: 0 }
+pub const JointId.NONE: JointId = JointId { slot: 0xFFFF_FFFF, gen: 0 }

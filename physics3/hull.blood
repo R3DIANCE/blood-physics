@@ -1,0 +1,575 @@
+/// Convex hulls: building them from points, their mass, and finding their corners.
+/// The half-edge structure and the mass integrals follow Box3D by Erin Catto (MIT); see
+/// THIRD_PARTY.md. The builder is this package's own.
+namespace physics3
+
+/// The most corners a hull keeps.
+pub const MAX_CORNERS: u64 = 64
+
+/// Eight corners side by side, so that all are tested at once. Unused places repeat the last one.
+@derive(Copy)
+struct Eight { x: [f32; 8], y: [f32; 8], z: [f32; 8] }
+
+/// Eight edges side by side: where each starts, its direction and the normals of both faces.
+/// Unused places are zero, which no test accepts.
+@derive(Copy)
+struct EdgeEight {
+    x: [f32; 8] = [0.0; 8]
+    y: [f32; 8] = [0.0; 8]
+    z: [f32; 8] = [0.0; 8]
+    ex: [f32; 8] = [0.0; 8]
+    ey: [f32; 8] = [0.0; 8]
+    ez: [f32; 8] = [0.0; 8]
+    ux: [f32; 8] = [0.0; 8]
+    uy: [f32; 8] = [0.0; 8]
+    uz: [f32; 8] = [0.0; 8]
+    vx: [f32; 8] = [0.0; 8]
+    vy: [f32; 8] = [0.0; 8]
+    vz: [f32; 8] = [0.0; 8]
+}
+
+@derive(Copy)
+struct Plane { n: math.Vec3, d: f32 }
+
+/// How far `v` is outside the plane.
+@inline
+fn Plane.gap(p: Plane, v: math.Vec3) -> f32 { p.n.dot(v) - p.d }
+
+/// An edge as seen from one of its two faces, counterclockwise. The other half of edge `i` is
+/// `i ^ 1`.
+@derive(Copy)
+struct Half { from: u16, next: u16, face: u16 }
+
+/// A convex solid with up to 64 corners. Build it once with [[Hull.new]], give it to a world with
+/// [[World.add_hull]], and use it for any number of shapes.
+pub struct Hull {
+    priv points: Vec<math.Vec3>
+    priv planes: Vec<Plane>
+    /// One half edge of each face and one that leaves each corner.
+    priv faces: Vec<u16>
+    priv leaves: Vec<u16>
+    priv edges: Vec<Half>
+    priv eights: Vec<Eight>
+    priv edge_eights: Vec<EdgeEight>
+    priv center: math.Vec3
+    priv volume: f32
+    /// Around the centre, for a density of 1.
+    priv inertia: Inertia
+    /// From the centre to the nearest face.
+    priv inner: f32
+}
+
+/// The smallest convex solid around `points`. Points inside it or within about a ten thousandth of
+/// its size from its surface are left out, and if it still has more than 64 corners, those that
+/// matter least. Refuses fewer than 4 points and what is flat, that is less than 5 mm from the
+/// centre to a face.
+pub fn Hull.new(points: [math.Vec3]) -> Hull fails { physics.Refused } {
+    if points.len() < 4 { fail .BadShape }
+    for v in points {
+        if !is_sane(v) { fail .BadNumber }
+    }
+    // Faces that are nearly in one plane become one. If that leads to a contradiction, try again
+    // with less tolerance.
+    let tolerance: f64 = 1.0e-4
+    for _ in 0..3u64 {
+        let r = try build_hull(points, tolerance)
+        if r is .Ok(h) { return move h }
+        tolerance *= 0.1
+    }
+    fail .BadShape
+}
+
+@inline
+pub fn Hull.corner_count(h: Hull) -> u64 { h.points.len() }
+@inline
+pub fn Hull.corner(h: Hull, i: u64) -> math.Vec3 { h.points[i] }
+@inline
+pub fn Hull.face_count(h: Hull) -> u64 { h.planes.len() }
+/// The outward normal of face `i`.
+@inline
+pub fn Hull.normal(h: Hull, i: u64) -> math.Vec3 { h.planes[i].n }
+
+/// The corners of face `i`, counterclockwise from outside.
+pub fn Hull.face(h: Hull, i: u64) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    let e = h.faces[i]
+    loop {
+        out.push(h.points[h.edges[e].from])
+        e = h.edges[e].next
+        if e == h.faces[i] { break }
+    }
+    out
+}
+
+/// How far `v` is outside the hull, or as a negative number how deep inside. Not exact beside
+/// corners and edges, where it is too small.
+fn Hull.depth(h: Hull, v: math.Vec3) -> f32 {
+    let far = -std.f32.MAX
+    for p in h.planes { far = physics.most(far, p.gap(v)) }
+    far
+}
+
+/// The mass of the hull when made of `density` kilograms per cubic metre.
+pub fn Hull.mass(h: Hull, density: f32) -> Mass { Mass { mass: density * h.volume, center: h.center, inertia: h.inertia.scale(density) } }
+
+/// The corner furthest in direction `d`.
+@inline
+fn Hull.support(h: Hull, d: math.Vec3) -> u64 {
+    let best: u64 = 0
+    let value = -std.f32.MAX
+    let dx = physics.wide(d.x)
+    let dy = physics.wide(d.y)
+    let dz = physics.wide(d.z)
+    for k in 0..h.eights.len() {
+        let s = physics.load(h.eights[k].x) * dx + physics.load(h.eights[k].y) * dy + physics.load(h.eights[k].z) * dz
+        let most = s.reduce_max()
+        if most > value {
+            value = most
+            best = k * 8 + (s == physics.wide(most)).bitmask().trailing_zeros().to_u64()
+        }
+    }
+    best
+}
+
+/// What a freed place holds.
+fn Hull.nothing() -> Hull {
+    Hull {
+        points: [], planes: [], faces: [], leaves: [], edges: [], eights: [], edge_eights: [], center: math.Vec3.ZERO, volume: 0.0,
+        inertia: Inertia {}, inner: 0.0,
+    }
+}
+
+fn Hull.bytes(h: Hull) -> u64 {
+    h.points.cap() * 12 + h.planes.cap() * 16 + (h.faces.cap() + h.leaves.cap()) * 2 + h.edges.cap() * 6 +
+        h.eights.cap() * std.mem.size_of<Eight>() + h.edge_eights.cap() * std.mem.size_of<EdgeEight>() + std.mem.size_of<Hull>()
+}
+
+/// A box of twice `half` at `at`.
+fn box_hull(half: math.Vec3, at: Pose) -> Hull fails { physics.Refused } {
+    let points: Vec<math.Vec3> = []
+    for i in 0..8u32 {
+        points.push(at.apply(vec(if (i & 1) != 0 { half.x } else { -half.x }, if (i & 2) != 0 { half.y } else { -half.y }, if (i & 4) != 0 { half.z } else { -half.z })))
+    }
+    let loops: Vec<Vec<u32>> = []
+    loops.push([0, 4, 6, 2])
+    loops.push([1, 3, 7, 5])
+    loops.push([0, 1, 5, 4])
+    loops.push([2, 6, 7, 3])
+    loops.push([0, 2, 3, 1])
+    loops.push([4, 5, 7, 6])
+    let h = assemble(points, loops)?
+    // Straight from the numbers, so that a cube turns the same about every axis.
+    let mass = 8.0 * half.x * half.y * half.z
+    let k = mass / 3.0
+    let xx = half.x * half.x
+    let yy = half.y * half.y
+    let zz = half.z * half.z
+    h.center = at.p
+    h.volume = mass
+    h.inertia = Inertia { xx: k * (yy + zz), yy: k * (xx + zz), zz: k * (xx + yy) }
+    if at.q != math.Quat.IDENTITY && !(xx == yy && yy == zz) { h.inertia = h.inertia.turned(at.q) }
+    h.inner = physics.least(half.x, physics.least(half.y, half.z))
+    if h.inner < physics.SLOP { fail .BadShape }
+    move h
+}
+
+/// A vector in double precision: slivers between nearly flat faces need it.
+@derive(Copy)
+struct Fine { x: f64, y: f64, z: f64 }
+@inline
+fn Fine.of(v: math.Vec3) -> Fine { Fine { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
+@inline
+fn Fine.sub(a: Fine, b: Fine) -> Fine { Fine { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline
+fn Fine.dot(a: Fine, b: Fine) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+fn Fine.cross(a: Fine, b: Fine) -> Fine { Fine { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@inline
+fn Fine.size(a: Fine) -> f64 { a.dot(a).sqrt() }
+
+/// A triangle while the hull grows.
+@derive(Copy)
+struct Tri {
+    a: u32
+    b: u32
+    c: u32
+    /// The normal, not of length 1 for `area`, twice the area.
+    n: Fine
+    d: f64
+    area: f64
+    /// The face it becomes part of, or a mark while building.
+    face: u32 = 0xFFFF_FFFF
+}
+
+fn tri(ps: Vec<Fine>, a: u32, b: u32, c: u32) -> Tri {
+    let n = ps[b].sub(ps[a]).cross(ps[c].sub(ps[a]))
+    let area = n.size()
+    let k = if area > 0.0 { 1.0 / area } else { 0.0 }
+    let u = Fine { x: k * n.x, y: k * n.y, z: k * n.z }
+    Tri { a: a, b: b, c: c, n: u, d: u.dot(ps[a]), area: area }
+}
+
+@inline
+fn Tri.gap(t: Tri, v: Fine) -> f64 { t.n.dot(v) - t.d }
+
+/// The triangle that has the edge from `a` to `b`.
+fn with_edge(ts: Vec<Tri>, a: u32, b: u32) -> u64 {
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if (t.a == a && t.b == b) || (t.b == a && t.c == b) || (t.c == a && t.a == b) { return i }
+    }
+    ts.len()
+}
+
+/// Grows a tetrahedron by the point furthest outside until none is left, then joins triangles in
+/// one plane to faces.
+fn build_hull(points: [math.Vec3], relative: f64) -> Hull fails { physics.Refused } {
+    let ps: Vec<Fine> = []
+    let lo = Fine.of(points[0])
+    let hi = lo
+    for v in points {
+        let p = Fine.of(v)
+        lo = Fine { x: lo.x.min(p.x), y: lo.y.min(p.y), z: lo.z.min(p.z) }
+        hi = Fine { x: hi.x.max(p.x), y: hi.y.max(p.y), z: hi.z.max(p.z) }
+    }
+    let mid = Fine { x: 0.5 * (lo.x + hi.x), y: 0.5 * (lo.y + hi.y), z: 0.5 * (lo.z + hi.z) }
+    let size = hi.sub(lo).size()
+    // Far from the origin the corners themselves are only this exact.
+    let coarse = (lo.x.abs().max(hi.x.abs()) + lo.y.abs().max(hi.y.abs()) + lo.z.abs().max(hi.z.abs())) * 2.4e-7
+    let tol = (relative * size).max(coarse)
+    if !(size > 20.0 * tol) { fail .BadShape }
+    for v in points { ps.push(Fine.of(v).sub(mid)) }
+
+    // The start: two points far apart, one far from their line, one far from that plane.
+    let i0: u64 = 0
+    let i1: u64 = 0
+    let far: f64 = 0.0
+    for i in 0..ps.len() { if ps[i].dot(ps[i]) > ps[i0].dot(ps[i0]) { i0 = i } }
+    for i in 0..ps.len() {
+        let e = ps[i].sub(ps[i0]).size()
+        if e > far {
+            far = e
+            i1 = i
+        }
+    }
+    let i2: u64 = 0
+    let e01 = ps[i1].sub(ps[i0])
+    far = 0.0
+    for i in 0..ps.len() {
+        let e = e01.cross(ps[i].sub(ps[i0])).size()
+        if e > far {
+            far = e
+            i2 = i
+        }
+    }
+    if !(far > 10.0 * tol * e01.size()) { fail .BadShape }
+    let base = tri(ps, i0.to_u32(), i1.to_u32(), i2.to_u32())
+    let i3: u64 = 0
+    far = 0.0
+    for i in 0..ps.len() {
+        let e = base.gap(ps[i]).abs()
+        if e > far {
+            far = e
+            i3 = i
+        }
+    }
+    if !(far > 10.0 * tol) { fail .BadShape }
+    let a = i0.to_u32()
+    let b = i1.to_u32()
+    let c = i2.to_u32()
+    let d = i3.to_u32()
+    // The first triangle must look away from the fourth point.
+    if base.gap(ps[i3]) > 0.0 {
+        let x = b
+        b = c
+        c = x
+    }
+    let ts: Vec<Tri> = [tri(ps, a, b, c), tri(ps, a, d, b), tri(ps, b, d, c), tri(ps, c, d, a)]
+    let used: u64 = 4
+    let edges: Vec<(u32, u32)> = []
+    while used < MAX_CORNERS {
+        let most = tol
+        let top: u64 = 0
+        let which = ps.len()
+        for t in 0..ts.len() {
+            for i in 0..ps.len() {
+                let g = ts[t].gap(ps[i])
+                if g > most {
+                    most = g
+                    which = i
+                    top = t
+                }
+            }
+        }
+        if which == ps.len() { break }
+        // Everything the point can see goes, as far as it hangs together with the furthest one.
+        let seen: u32 = 1
+        for t in 0..ts.len() { ts[t].face = 0 }
+        ts[top].face = seen
+        let stack: Vec<u32> = [top.to_u32()]
+        edges.clear()
+        while stack.len() > 0 {
+            let t = ts[stack[stack.len() - 1]]
+            stack.truncate(stack.len() - 1)
+            for (x, y) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+                let o = with_edge(ts, y, x)
+                if o == ts.len() { fail .BadShape }
+                if ts[o].face == seen { continue }
+                if ts[o].gap(ps[which]) > tol {
+                    ts[o].face = seen
+                    stack.push(o.to_u32())
+                }
+            }
+        }
+        for i in 0..ts.len() {
+            let t = ts[i]
+            if t.face != seen { continue }
+            for (x, y) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+                if ts[with_edge(ts, y, x)].face != seen { edges.push((x, y)) }
+            }
+        }
+        let kept: Vec<Tri> = []
+        for t in ts { if t.face != seen { kept.push(t) } }
+        for (x, y) in edges { kept.push(tri(ps, x, y, which.to_u32())) }
+        ts = move kept
+        used += 1
+        // More triangles than a closed surface of that many corners can have.
+        if ts.len() > 2 * used { fail .BadShape }
+    }
+
+    // Faces: from the largest triangle on, take in neighbours that lie in its plane.
+    for i in 0..ts.len() { ts[i].face = physics.NONE }
+    let face_count: u32 = 0
+    loop {
+        let seed = ts.len()
+        for i in 0..ts.len() {
+            if ts[i].face == physics.NONE && (seed == ts.len() || ts[i].area > ts[seed].area) { seed = i }
+        }
+        if seed == ts.len() { break }
+        let s = ts[seed]
+        ts[seed].face = face_count
+        let stack: Vec<u32> = [seed.to_u32()]
+        while stack.len() > 0 {
+            let t = ts[stack[stack.len() - 1]]
+            stack.truncate(stack.len() - 1)
+            for (x, y) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+                let o = with_edge(ts, y, x)
+                if o == ts.len() { fail .BadShape }
+                let n = ts[o]
+                if n.face != physics.NONE { continue }
+                if s.gap(ps[n.a]).abs() <= 2.0 * tol && s.gap(ps[n.b]).abs() <= 2.0 * tol && s.gap(ps[n.c]).abs() <= 2.0 * tol {
+                    ts[o].face = face_count
+                    stack.push(o.to_u32())
+                }
+            }
+        }
+        face_count += 1
+    }
+
+    // The outline of each face, then without corners that only two faces share.
+    let loops: Vec<Vec<u32>> = []
+    let degree: Vec<u32> = Vec.filled(ps.len(), 0)
+    for f in 0..face_count {
+        edges.clear()
+        for i in 0..ts.len() {
+            let t = ts[i]
+            if t.face != f { continue }
+            for (x, y) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+                if ts[with_edge(ts, y, x)].face != f { edges.push((x, y)) }
+            }
+        }
+        if edges.len() < 3 { fail .BadShape }
+        let ring: Vec<u32> = []
+        let (start, at) = edges[0]
+        ring.push(start)
+        while at != start && ring.len() < edges.len() {
+            ring.push(at)
+            let next = physics.NONE
+            for (x, y) in edges { if x == at { next = y } }
+            if next == physics.NONE { fail .BadShape }
+            at = next
+        }
+        if at != start || ring.len() != edges.len() { fail .BadShape }
+        for v in ring { degree[v] += 1 }
+        loops.push(move ring)
+    }
+    let place: Vec<u32> = Vec.filled(ps.len(), physics.NONE)
+    let corners: Vec<math.Vec3> = []
+    for f in 0..loops.len() {
+        let ring: Vec<u32> = []
+        for v in loops[f] {
+            if degree[v] < 3 { continue }
+            if place[v] == physics.NONE {
+                place[v] = corners.len().to_u32()
+                corners.push(points[v])
+            }
+            ring.push(place[v])
+        }
+        if ring.len() < 3 { fail .BadShape }
+        loops[f] = move ring
+    }
+    let h = assemble(corners, loops)?
+    if h.points.len() + h.planes.len() != h.edges.len() / 2 + 2 { fail .BadShape }
+    // Every point that was used must be inside, and every corner on the outside.
+    let slack = (4.0 * tol).to_f32()
+    for p in h.planes {
+        for v in h.points { if p.gap(v) > slack { fail .BadShape } }
+    }
+    if !(h.inner >= physics.SLOP) { fail .BadShape }
+    move h
+}
+
+/// Makes a hull of corners and faces, each face a ring of corner numbers, counterclockwise from
+/// outside.
+fn assemble(points: Vec<math.Vec3>, loops: Vec<Vec<u32>>) -> Hull fails { physics.Refused } {
+    let n = points.len()
+    let h = Hull {
+        points: [], planes: [], faces: [], leaves: Vec.filled(n, 0xFFFF), edges: [], eights: [], edge_eights: [], center: math.Vec3.ZERO,
+        volume: 0.0, inertia: Inertia {}, inner: 0.0,
+    }
+    for v in points { h.points.push(v) }
+    // The number of the half edge from one corner to another.
+    let number: Vec<u16> = Vec.filled(n * n, 0xFFFF)
+    for ring in loops {
+        for k in 0..ring.len() {
+            let a = ring[k].to_u64()
+            let b = ring[if k + 1 < ring.len() { k + 1 } else { 0u64 }].to_u64()
+            if number[a * n + b] != 0xFFFF { continue }
+            number[a * n + b] = h.edges.len().to_u16()
+            number[b * n + a] = (h.edges.len() + 1).to_u16()
+            h.edges.push(Half { from: a.to_u16(), next: 0xFFFF, face: 0xFFFF })
+            h.edges.push(Half { from: b.to_u16(), next: 0xFFFF, face: 0xFFFF })
+        }
+    }
+    for f in 0..loops.len() {
+        let count = loops[f].len()
+        let first = number[loops[f][0].to_u64() * n + loops[f][1].to_u64()]
+        h.faces.push(first)
+        for k in 0..count {
+            let a = loops[f][k].to_u64()
+            let b = loops[f][(k + 1) % count].to_u64()
+            let c = loops[f][(k + 2) % count].to_u64()
+            let e = number[a * n + b]
+            // Two faces with the same edge in the same direction are no surface.
+            if h.edges[e].face != 0xFFFF { fail .BadShape }
+            h.edges[e].face = f.to_u16()
+            h.edges[e].next = number[b * n + c]
+            h.leaves[a] = e
+        }
+        // Newell's method: a normal from all corners.
+        let sum = Fine { x: 0.0, y: 0.0, z: 0.0 }
+        let base = Fine.of(points[loops[f][0]])
+        for k in 0..count {
+            let a = Fine.of(points[loops[f][k]]).sub(base)
+            let b = Fine.of(points[loops[f][(k + 1) % count]]).sub(base)
+            let x = a.cross(b)
+            sum = Fine { x: sum.x + x.x, y: sum.y + x.y, z: sum.z + x.z }
+        }
+        let m = sum.size()
+        if !(m > 0.0) { fail .BadShape }
+        let u = Fine { x: sum.x / m, y: sum.y / m, z: sum.z / m }
+        let d: f64 = 0.0
+        for k in 0..count { d += u.dot(Fine.of(points[loops[f][k]])) }
+        h.planes.push(Plane { n: vec(u.x.to_f32(), u.y.to_f32(), u.z.to_f32()), d: (d / count.to_f64()).to_f32() })
+    }
+    for e in h.edges { if e.face == 0xFFFF { fail .BadShape } }
+    h.fill_eights()
+    h.weigh()?
+    move h
+}
+
+fn Hull.fill_eights(mut h: Hull) {
+    let n = h.points.len()
+    for k in 0..(n + 7) / 8 {
+        let e = Eight { x: [0.0; 8], y: [0.0; 8], z: [0.0; 8] }
+        for i in 0..8u64 {
+            let v = h.points[if k * 8 + i < n { k * 8 + i } else { n - 1 }]
+            e.x[i] = v.x
+            e.y[i] = v.y
+            e.z[i] = v.z
+        }
+        h.eights.push(e)
+    }
+    let pairs = h.edges.len() / 2
+    for k in 0..(pairs + 7) / 8 {
+        let e = EdgeEight {}
+        for i in 0..8u64 {
+            let at = k * 8 + i
+            if at >= pairs { break }
+            let one = h.edges[2 * at]
+            let two = h.edges[2 * at + 1]
+            let p = h.points[one.from]
+            let d = h.points[two.from].sub(p)
+            let u = h.planes[one.face].n
+            let v = h.planes[two.face].n
+            e.x[i] = p.x
+            e.y[i] = p.y
+            e.z[i] = p.z
+            e.ex[i] = d.x
+            e.ey[i] = d.y
+            e.ez[i] = d.z
+            e.ux[i] = u.x
+            e.uy[i] = u.y
+            e.uz[i] = u.z
+            e.vx[i] = v.x
+            e.vy[i] = v.y
+            e.vz[i] = v.z
+        }
+        h.edge_eights.push(e)
+    }
+}
+
+/// Volume, centre and inertia, summed over tetrahedra from one corner.
+fn Hull.weigh(mut h: Hull) fails { physics.Refused } {
+    let o = h.points[0]
+    let six: f64 = 0.0
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let cz: f64 = 0.0
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let zz: f64 = 0.0
+    let xy: f64 = 0.0
+    let xz: f64 = 0.0
+    let yz: f64 = 0.0
+    for f in h.faces {
+        let first = h.edges[f]
+        let a = Fine.of(h.points[first.from].sub(o))
+        let e = first.next
+        loop {
+            let next = h.edges[e].next
+            if next == f { break }
+            let b = Fine.of(h.points[h.edges[e].from].sub(o))
+            let c = Fine.of(h.points[h.edges[next].from].sub(o))
+            let det = a.dot(b.cross(c))
+            let s = Fine { x: a.x + b.x + c.x, y: a.y + b.y + c.y, z: a.z + b.z + c.z }
+            six += det
+            cx += det * s.x
+            cy += det * s.y
+            cz += det * s.z
+            xx += det * (a.x * a.x + b.x * b.x + c.x * c.x + s.x * s.x)
+            yy += det * (a.y * a.y + b.y * b.y + c.y * c.y + s.y * s.y)
+            zz += det * (a.z * a.z + b.z * b.z + c.z * c.z + s.z * s.z)
+            xy += det * (a.x * a.y + b.x * b.y + c.x * c.y + s.x * s.y)
+            xz += det * (a.x * a.z + b.x * b.z + c.x * c.z + s.x * s.z)
+            yz += det * (a.y * a.z + b.y * b.z + c.y * c.z + s.y * s.z)
+            e = next
+        }
+    }
+    if !(six > 0.0) { fail .BadShape }
+    let m = six / 6.0
+    let k = 0.25 / six
+    let x = k * cx
+    let y = k * cy
+    let z = k * cz
+    h.volume = m.to_f32()
+    h.center = vec((o.x.to_f64() + x).to_f32(), (o.y.to_f64() + y).to_f32(), (o.z.to_f64() + z).to_f32())
+    h.inertia = Inertia {
+        xx: ((yy + zz) / 120.0 - m * (y * y + z * z)).to_f32(), yy: ((xx + zz) / 120.0 - m * (x * x + z * z)).to_f32(),
+        zz: ((xx + yy) / 120.0 - m * (x * x + y * y)).to_f32(), xy: (m * x * y - xy / 120.0).to_f32(), xz: (m * x * z - xz / 120.0).to_f32(),
+        yz: (m * y * z - yz / 120.0).to_f32(),
+    }
+    let near = std.f32.MAX
+    for p in h.planes { near = physics.least(near, -p.gap(h.center)) }
+    h.inner = near
+}

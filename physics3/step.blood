@@ -1,0 +1,664 @@
+/// `World.step`: pairs, contacts, solving, fast bodies, sleep and sensors.
+/// The order of work follows Box3D by Erin Catto (MIT); see THIRD_PARTY.md.
+namespace physics3
+
+/// What acts on a body in every substep.
+@derive(Copy)
+struct Drive {
+    dv: math.Vec3 = math.Vec3.ZERO
+    dw: math.Vec3 = math.Vec3.ZERO
+    keep_v: f32 = 1.0
+    keep_w: f32 = 1.0
+    /// For bodies that wobble when they spin: the inertia in the body's frame and the rotation at
+    /// the start of the step. Zero for the others.
+    inertia: Inertia = Inertia {}
+    q: math.Quat = math.Quat.IDENTITY
+}
+
+/// Moves the world on by `dt` seconds. Use the same `dt` every time, for example 1/60. False, and
+/// nothing happens, unless `dt` is above 0 and at most 1.
+pub fn World.step(mut w: World, dt: f32) -> bool {
+    if !(dt > 0.0 && dt <= 1.0) { return false }
+    w.events.begins.clear()
+    w.events.ends.clear()
+    w.events.hits.clear()
+    w.events.sensor_begins.clear()
+    w.events.sensor_ends.clear()
+    w.events.fell_asleep.clear()
+    std.mem.swap(mut w.events.ends, mut w.late_ends)
+    std.mem.swap(mut w.events.sensor_ends, mut w.late_sensor_ends)
+    w.count = w.count.wrapping_add(1)
+    w.find_pairs()
+    w.collide()
+    w.solve(dt)
+    w.finish(dt)
+    w.sweep_fast(dt)
+    w.trees[1].tidy()
+    w.trees[2].tidy()
+    w.rest()
+    w.sense()
+    true
+}
+
+/// Adds contacts for shapes whose boxes have come to overlap since the last step.
+fn World.find_pairs(mut w: World) {
+    w.keys.clear()
+    w.trees[2].self_pairs(mut w.duos, mut w.keys)
+    w.trees[2].cross_pairs(w.trees[0], mut w.duos, mut w.keys)
+    w.trees[2].cross_pairs(w.trees[1], mut w.duos, mut w.keys)
+    for t in 0..3u64 { w.trees[t].settle(mut w.duos) }
+    let n: u64 = 0
+    for k in 0..w.keys.len() {
+        let key = w.keys[k]
+        if w.pairs.has(key) { continue }
+        let (i, o) = physics.Pairs.slots(key)
+        let row = w.shapes[i]
+        let other = w.shapes[o]
+        if other.body == row.body || ((row.flags | other.flags) & SENSOR) != 0 || !row.filter.accepts(other.filter) { continue }
+        if w.is_joined(row.body, other.body) { continue }
+        w.keys[n] = key
+        n += 1
+    }
+    w.keys.truncate(n)
+    // Whatever the trees look like, the contacts come in the order of the shapes.
+    physics.sort_keys(mut w.keys, mut w.spare_keys)
+    for k in 0..n {
+        let (i, o) = physics.Pairs.slots(w.keys[k])
+        w.add_contact(i, o)
+    }
+}
+
+@inline
+fn rank(f: Form) -> u32 {
+    match f {
+        .Sphere => 0
+        .Capsule => 1
+        .Hull => 2
+    }
+}
+
+/// The shape of the higher rank is A, so that fewer pairings need code of their own.
+fn World.add_contact(mut w: World, i: u32, o: u32) {
+    let ri = rank(w.shapes[i].form)
+    let ro = rank(w.shapes[o].form)
+    let is_first = ri > ro || (ri == ro && i < o)
+    let a = if is_first { i } else { o }
+    let b = if is_first { o } else { i }
+    let e = w.contact_slots.take()
+    if e == w.contacts.len() { w.contacts.push(Contact {}) }
+    w.contacts[e] = Contact { shape_a: a, shape_b: b, flags: (w.shapes[a].flags | w.shapes[b].flags) & (TOUCH_EVENTS | HIT_EVENTS) }
+    w.pairs.insert(physics.Pairs.key(a, b), e)
+    w.net.add_contact(e, w.shapes[a].body, w.shapes[b].body)
+}
+
+/// The contact points of two shapes, in the frame of the body of `a`.
+fn touch(rounds: Vec<Round>, solids: Vec<Solid>, mut cuts: Cuts, a: ShapeRow, b: ShapeRow, at: Pose, mut axis: Axis) -> Touch {
+    if a.form is .Hull {
+        if b.form is .Hull { return touch_hulls(solids[a.at].hull, solids[b.at].hull, at, mut axis, mut cuts) }
+        let r = rounds[b.at]
+        if b.form is .Sphere { return touch_hull_sphere(solids[a.at].hull, at.apply(r.a), r.radius) }
+        return touch_hull_capsule(solids[a.at].hull, at.apply(r.a), at.apply(r.b), r.radius)
+    }
+    let r = rounds[a.at]
+    let s = rounds[b.at]
+    if b.form is .Sphere { return touch_round_sphere(r, at.apply(s.a), s.radius) }
+    touch_capsules(r, Round { a: at.apply(s.a), b: at.apply(s.b), radius: s.radius })
+}
+
+/// The cosine of half of 10 degrees, squared: contacts are worked out again after a larger turn.
+const RECYCLE_COS: f32 = 0.99240388
+
+/// Works out the contact points of every pair near an awake body, or moves the old points along
+/// while the bodies have hardly moved against each other. That shortcut is Box3D's contact
+/// recycling by Erin Catto.
+fn World.collide(mut w: World) {
+    w.gone.clear()
+    w.changed.clear()
+    w.recycled = 0
+    for k in 0..w.net.active_contacts.len() {
+        let e = w.net.active_contacts[k]
+        let ia = w.contacts[e].shape_a
+        let ib = w.contacts[e].shape_b
+        if !physics.Bounds.overlaps<Aabb>(w.boxes[ia], w.boxes[ib]) {
+            w.gone.push(e)
+            continue
+        }
+        let na = w.net.contacts[e].a
+        let nb = w.net.contacts[e].b
+        let qa = w.bodies[na].pose.q
+        let qb = w.bodies[nb].pose.q
+        let was = w.net.contacts[e].binds
+        let at = w.bodies[na].pose.to(w.bodies[nb].pose)
+        let flags = w.contacts[e].flags
+        if (flags & HAS_CACHE) != 0 {
+            let old_a = w.contacts[e].qa
+            let old_b = w.contacts[e].qb
+            let ca = qa.dot(old_a)
+            let cb = qb.dot(old_b)
+            let most = physics.most(if w.net.is_awake(na) { w.bodies[na].most } else { 0.0 }, if w.net.is_awake(nb) { w.bodies[nb].most } else { 0.0 })
+            // The turn of B against A since then; twice the sine of half the angle.
+            let t = between(between(old_a, old_b), at.q)
+            let far = norm(at.p.sub(w.contacts[e].apart)) + 2.0 * most * (t.x * t.x + t.y * t.y + t.z * t.z).sqrt()
+            let limit = if was { physics.RECYCLE } else { physics.SPECULATIVE }
+            if ca * ca > RECYCLE_COS && cb * cb > RECYCLE_COS && far < limit {
+                let da = Turn.new(qa.mul(old_a.conjugate()))
+                let db = Turn.new(qb.mul(old_b.conjugate()))
+                let d = w.bodies[nb].center.sub(w.bodies[na].center)
+                let n = w.contacts[e].normal
+                for i in 0..w.contacts[e].n {
+                    let p = w.contacts[e].p[i]
+                    w.contacts[e].p[i].gap = p.gap0 + d.add(db.apply(p.rb).sub(da.apply(p.ra))).dot(n)
+                }
+                w.recycled += 1
+                continue
+            }
+        }
+        let sa = w.shapes[ia]
+        let sb = w.shapes[ib]
+        let axis = w.contacts[e].axis
+        let t = touch(w.rounds.items, w.solids, mut w.cuts, sa, sb, at, mut axis)
+        w.contacts[e].axis = axis
+        w.contacts[e].qa = qa
+        w.contacts[e].qb = qb
+        w.contacts[e].apart = at.p
+        w.contacts[e].flags = flags | HAS_CACHE
+        if (t.n > 0) != was { w.changed.push(e) }
+        if t.n == 0 {
+            w.contacts[e].n = 0
+            w.contacts[e].twist_impulse = 0.0
+            w.contacts[e].friction_impulse = math.Vec3.ZERO
+            w.contacts[e].rolling_impulse = math.Vec3.ZERO
+            continue
+        }
+        let turn = Turn.new(qa)
+        let normal = turn.apply(t.normal)
+        w.contacts[e].normal = normal
+        w.contacts[e].friction = (sa.surface.friction * sb.surface.friction).sqrt()
+        w.contacts[e].restitution = physics.most(sa.surface.restitution, sb.surface.restitution)
+        w.contacts[e].belt = if sa.belt == math.Vec3.ZERO && sb.belt == math.Vec3.ZERO { math.Vec3.ZERO } else { rotate(qa, sa.belt).sub(rotate(qb, sb.belt)) }
+        let rolling = physics.most(sa.surface.rolling_resistance, sb.surface.rolling_resistance)
+        w.contacts[e].rolling = if rolling > 0.0 { rolling * physics.most(w.roundness(sa), w.roundness(sb)) } else { 0.0 }
+        let turned = turn.apply(w.bodies[na].local)
+        let back = w.bodies[na].pose.p.sub(w.bodies[nb].center)
+        let d = w.bodies[nb].center.sub(w.bodies[na].center)
+        let old = w.contacts[e].p
+        let old_n = w.contacts[e].n
+        for i in 0..t.n {
+            let r = turn.apply(t.point[i])
+            // `ra` is from A's centre; `rb` the same world point from B's centre.
+            let p = ContactPoint { ra: r.sub(turned), rb: r.add(back), gap: t.gap[i], id: t.id[i] }
+            p.gap0 = p.gap - p.rb.sub(p.ra).add(d).dot(normal)
+            for j in 0..old_n { if old[j].id == p.id { p.normal = old[j].normal } }
+            w.contacts[e].p[i] = p
+        }
+        w.contacts[e].n = t.n
+    }
+    for k in 0..w.changed.len() {
+        let e = w.changed[k]
+        let c = w.contacts[e]
+        let pair = w.shape_pair(c)
+        let a = w.net.contacts[e].a
+        let b = w.net.contacts[e].b
+        if c.n > 0 {
+            w.net.begin_touch(e)
+            if (c.flags & TOUCH_EVENTS) != 0 { w.events.begins.push(pair) }
+            // A moving platform wakes what it reaches.
+            if !w.net.is_awake(a) { w.wake_slot(a) }
+            if !w.net.is_awake(b) { w.wake_slot(b) }
+        } else {
+            w.net.end_touch(e)
+            if (c.flags & TOUCH_EVENTS) != 0 { w.events.ends.push(pair) }
+            if !w.net.is_awake(a) { w.wake_slot(a) }
+            if !w.net.is_awake(b) { w.wake_slot(b) }
+        }
+    }
+    for k in 0..w.gone.len() { w.drop_contact(w.gone[k], false) }
+}
+
+/// The radius with which a shape rolls.
+@inline
+fn World.roundness(w: World, s: ShapeRow) -> f32 {
+    match s.form {
+        .Hull => 0.25 * w.solids[s.at].hull.inner
+        _ => w.rounds.items[s.at].radius
+    }
+}
+
+fn World.solve(mut w: World, dt: f32) {
+    let substeps = if w.def.substeps < 1 { 1 } else if w.def.substeps > 64 { 64 } else { w.def.substeps }
+    let h = dt / substeps.to_f32()
+    let inv_h = substeps.to_f32() / dt
+    let n = w.net.awake.len()
+    let gravity = if is_sane(w.def.gravity) { w.def.gravity } else { math.Vec3.ZERO }
+    w.states.clear()
+    w.drives.clear()
+    w.states.push(State {}.close())
+    for k in 0..n {
+        let b = w.bodies[w.net.awake[k]]
+        w.states.push(State { v: b.v, w: b.w }.close())
+        w.drives.push(if w.net.nodes[w.net.awake[k]].kind is .Dynamic {
+            Drive {
+                dv: along(gravity.scale(if b.inv.mass > 0.0 { h * b.gravity_scale } else { 0.0 }), h * b.inv.mass, b.force),
+                dw: b.inv.inertia.apply(b.torque).scale(h),
+                keep_v: 1.0 / (1.0 + h * b.linear_damping),
+                keep_w: if (b.flags & FIXED_ROTATION) != 0 { 0.0 } else { 1.0 / (1.0 + h * b.angular_damping) },
+                inertia: if (b.flags & ROUND) != 0 { Inertia {} } else { w.body_rows[w.net.awake[k]].inertia }, q: b.pose.q,
+            }
+        } else {
+            Drive {}
+        })
+    }
+    w.prepare_joints(h, inv_h)
+    let any_bounce = w.prepare_contacts(h, inv_h)
+    for _ in 0..substeps {
+        speed_up(w.drives, mut w.states, h)
+        warm_joints(w.joint_steps, mut w.states)
+        warm_start(mut w.blocks, mut w.states)
+        solve_joints(w.joints, mut w.joint_steps, mut w.states, h, inv_h, true)
+        push_apart(mut w.blocks, mut w.states, inv_h, w.def.push_speed)
+        move_on(mut w.states, h, w.def.max_speed, physics.MAX_TURN / dt)
+        solve_joints(w.joints, mut w.joint_steps, mut w.states, h, inv_h, false)
+        relax(mut w.blocks, mut w.states, inv_h)
+    }
+    if any_bounce {
+        bounce(mut w.blocks, mut w.states, inv_h, w.def.bounce_speed)
+        bounce(mut w.blocks, mut w.states, inv_h, w.def.bounce_speed)
+    }
+    store_joints(mut w.joints, w.joint_steps, inv_h)
+    w.store_contacts()
+}
+
+/// Gravity, forces and damping.
+fn speed_up(drives: Vec<Drive>, mut st: Vec<Slot>, h: f32) {
+    for i in 0..drives.len() {
+        let d = drives[i]
+        let s = st[i + 1].open()
+        s.v = along(d.dv, d.keep_v, s.v)
+        s.w = along(d.dw, d.keep_w, s.w)
+        if d.inertia.xx > 0.0 { s.w = wobble(d.inertia, s.dq.mul(d.q), s.w, h) }
+        st[i + 1] = s.close()
+    }
+}
+
+/// The gyroscopic torque: the spin of a body that is not equally hard to turn about every axis
+/// moves through the body. One implicit Newton step, which never adds energy.
+fn wobble(m: Inertia, q: math.Quat, spin: math.Vec3, h: f32) -> math.Vec3 {
+    let w = unrotate(q, spin)
+    let l = m.apply(w)
+    let f = w.cross(l).scale(h)
+    // The derivative of `I (x - w) + h x cross I x` at `w`, row by row.
+    let a = vec(m.xx + h * (w.y * m.xz - w.z * m.xy), m.xy + h * (w.y * m.yz - w.z * m.yy + l.z), m.xz + h * (w.y * m.zz - w.z * m.yz - l.y))
+    let b = vec(m.xy + h * (w.z * m.xx - w.x * m.xz - l.z), m.yy + h * (w.z * m.xy - w.x * m.yz), m.yz + h * (w.z * m.xz - w.x * m.zz + l.x))
+    let c = vec(m.xz + h * (w.x * m.xy - w.y * m.xx + l.y), m.yz + h * (w.x * m.yy - w.y * m.xy - l.x), m.zz + h * (w.x * m.yz - w.y * m.xz))
+    rotate(q, w.sub(solve_rows(a, b, c, f)))
+}
+
+/// Solves three equations given by the rows of the matrix. Zero when they have no single answer.
+fn solve_rows(a: math.Vec3, b: math.Vec3, c: math.Vec3, v: math.Vec3) -> math.Vec3 {
+    let x = b.cross(c)
+    let y = c.cross(a)
+    let z = a.cross(b)
+    let det = a.dot(x)
+    if det == 0.0 { return math.Vec3.ZERO }
+    let k = 1.0 / det
+    if !physics.is_within(k, std.f32.MAX) { return math.Vec3.ZERO }
+    vec(k * (x.x * v.x + y.x * v.y + z.x * v.z), k * (x.y * v.x + y.y * v.y + z.y * v.z), k * (x.z * v.x + y.z * v.y + z.z * v.z))
+}
+
+fn move_on(mut st: Vec<Slot>, h: f32, max_speed: f32, max_spin: f32) {
+    for i in 1..st.len() {
+        let s = st[i].open()
+        let vv = s.v.dot(s.v)
+        if vv > max_speed * max_speed { s.v = s.v.scale(max_speed / vv.sqrt()) }
+        let ww = s.w.dot(s.w)
+        if ww > max_spin * max_spin { s.w = s.w.scale(max_spin / ww.sqrt()) }
+        s.dp = along(s.dp, h, s.v)
+        s.dq = turned_by(s.dq, s.w.scale(h))
+        st[i] = s.close()
+    }
+}
+
+/// `q` after a small turn by the angle vector `v`.
+@inline
+fn turned_by(q: math.Quat, v: math.Vec3) -> math.Quat {
+    let d = math.Quat { x: 0.5 * v.x, y: 0.5 * v.y, z: 0.5 * v.z, w: 0.0 }.mul(q)
+    unit_quat(math.Quat { x: q.x + d.x, y: q.y + d.y, z: q.z + d.z, w: q.w + d.w })
+}
+
+/// Packs the touching contacts into blocks, colour by colour. The overflow gets a block each and
+/// comes first. Returns whether any of them bounces.
+fn World.prepare_contacts(mut w: World, h: f32, inv_h: f32) -> bool {
+    let hertz = physics.least(w.def.contact_hertz, 0.125 * inv_h)
+    let soft = physics.Soft.new(hertz, w.def.contact_damping, h)
+    // Stiffer against what does not move, so that nothing is pushed into the ground.
+    let hard = physics.Soft.new(2.0 * hertz, 0.5 * w.def.contact_damping, h)
+    let any_bounce = false
+    w.blocks.clear()
+    for c in 0..physics.COLORS + 1 {
+        let color = if c == 0 { physics.OVERFLOW } else { c - 1 }
+        let per_block: u64 = if color == physics.OVERFLOW { 1 } else { 8 }
+        let n = w.net.colors[color].len()
+        for k in 0..n {
+            let lane = k % per_block
+            if lane == 0 { w.blocks.push(Block {}) }
+            let e = w.net.colors[color][k]
+            let na = w.net.contacts[e].a
+            let nb = w.net.contacts[e].b
+            let a = w.state_index(na)
+            let b = w.state_index(nb)
+            let last = w.blocks.len() - 1
+            if w.contacts[e].restitution > 0.0 { any_bounce = true }
+            w.blocks[last].set(lane, e, w.contacts[e], a, b, w.bodies[na].inv, w.bodies[nb].inv, if a == 0 || b == 0 { hard } else { soft }, w.states)
+            if lane == per_block - 1 || k == n - 1 { w.blocks[last].finish() }
+        }
+    }
+    any_bounce
+}
+
+/// Keeps the impulses for the next step and reports hard impacts.
+fn World.store_contacts(mut w: World) {
+    for i in 0..w.blocks.len() {
+        for lane in 0..8u64 {
+            let e = w.blocks[i].contact[lane]
+            if e == physics.NONE { break }
+            let k = i
+            let t1 = across(w.contacts[e].normal)
+            let t2 = t1.cross(w.contacts[e].normal)
+            w.contacts[e].friction_impulse = t1.scale(sensible(w.blocks[k].friction1[lane])).add(t2.scale(sensible(w.blocks[k].friction2[lane])))
+            w.contacts[e].twist_impulse = sensible(w.blocks[k].twist[lane])
+            w.contacts[e].rolling_impulse = vec(sensible(w.blocks[k].rollx[lane]), sensible(w.blocks[k].rolly[lane]), sensible(w.blocks[k].rollz[lane]))
+            for j in 0..w.contacts[e].n { w.contacts[e].p[j].normal = sensible(w.blocks[k].p[j].normal[lane]) }
+            if (w.contacts[e].flags & HIT_EVENTS) != 0 {
+                let c = w.contacts[e]
+                let speed = w.def.hit_speed
+                let hit: Option<u64> = .None
+                for j in 0..c.n {
+                    let s = -w.blocks[i].p[j].speed[lane]
+                    if s > speed && w.blocks[i].p[j].total[lane] > 0.0 {
+                        speed = s
+                        hit = .Some(j.to_u64())
+                    }
+                }
+                if hit is .Some(j) {
+                    let pair = w.shape_pair(c)
+                    w.events.hits.push(Hit {
+                        a: pair.a, b: pair.b, point: w.bodies[w.net.contacts[e].a].center.add(c.p[j].ra), normal: c.normal, speed: speed,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// The last relaxation is not followed by a move, which would cap the speed. A state that is no
+/// longer a number, from joints that contradict each other with great force, becomes rest.
+@inline
+fn settled(s: State, max_speed: f32, max_spin: f32) -> State {
+    let t = s
+    let vv = s.v.dot(s.v)
+    if !(vv <= max_speed * max_speed) { t.v = if vv < std.f32.MAX { s.v.scale(max_speed / vv.sqrt()) } else { math.Vec3.ZERO } }
+    let ww = s.w.dot(s.w)
+    if !(ww <= max_spin * max_spin) { t.w = if ww < std.f32.MAX { s.w.scale(max_spin / ww.sqrt()) } else { math.Vec3.ZERO } }
+    if !is_sane(s.dp) || !(s.dq.length_sq() < 2.0) {
+        t.dp = math.Vec3.ZERO
+        t.dq = math.Quat.IDENTITY
+    }
+    t
+}
+
+/// An impulse to start the next step with, 0 if it is not a sensible number.
+@inline(always)
+fn sensible(x: f32) -> f32 { if physics.is_within(x, 1.0e15) { x } else { 0.0 } }
+
+/// Moves the bodies to where the solver put them and grows the boxes that no longer fit.
+fn World.finish(mut w: World, dt: f32) {
+    w.fast.clear()
+    w.changed.clear()
+    w.split = physics.NONE
+    let split_time: f32 = 0.0
+    for k in 0..w.net.awake.len() {
+        let i = w.net.awake[k]
+        let s = settled(w.states[k + 1].open(), w.def.max_speed, physics.MAX_TURN / dt)
+        let b = w.bodies[i]
+        let node = w.net.nodes[i]
+        b.center = b.center.add(s.dp)
+        b.pose.q = unit_quat(s.dq.mul(b.pose.q))
+        b.pose.p = b.center.sub(rotate(b.pose.q, b.local))
+        if node.kind is .Dynamic { b.inv.inertia = if (b.flags & ROUND) != 0 { w.body_rows[i].inverse } else { w.body_rows[i].inverse.turned(b.pose.q) } }
+        b.v = s.v
+        b.w = s.w
+        b.force = math.Vec3.ZERO
+        b.torque = math.Vec3.ZERO
+        let speed = norm(s.v) + norm(s.w) * b.most
+        let moved = norm(s.dp) + 2.0 * (s.dq.x * s.dq.x + s.dq.y * s.dq.y + s.dq.z * s.dq.z).sqrt() * b.most
+        // Being pushed out of an overlap counts as moving, but less.
+        let is_moving = physics.most(speed, 0.5 * moved / dt) > b.sleep_speed || (b.flags & NO_SLEEP) != 0 || !w.def.can_sleep
+        let is_fast = false
+        if is_moving {
+            b.sleep_time = 0.0
+            is_fast = node.kind is .Dynamic && w.def.continuous && physics.most(moved, speed * dt) > 0.5 * b.least
+            if node.kind is .Kinematic { w.stir_touching(i) }
+        } else {
+            b.sleep_time += dt
+        }
+        if is_fast {
+            w.fast.push(i)
+        } else {
+            b.c0 = b.center
+            b.q0 = b.pose.q
+        }
+        w.bodies[i] = b
+        if b.sleep_time < physics.TIME_TO_SLEEP {
+            w.net.islands[node.island].stirred = w.count
+        } else if w.net.islands[node.island].cuts > 0 && b.sleep_time > split_time {
+            split_time = b.sleep_time
+            w.split = node.island
+        }
+        if !is_fast { w.fit_boxes(i) }
+    }
+}
+
+/// Gives the shapes of a body new boxes where the old ones are left.
+@inline
+fn World.fit_boxes(mut w: World, i: u32) {
+    let pose = w.bodies[i].pose
+    let s = w.body_rows[i].first
+    while s != physics.NONE {
+        let row = w.shapes[s]
+        let tight = w.bounds_of(row, pose).grow(physics.SPECULATIVE)
+        if !physics.Bounds.contains<Aabb>(w.boxes[s], tight) {
+            w.boxes[s] = tight.grow(row.margin)
+            w.trees[tree_of(w.net.nodes[i].kind)].enlarge(row.leaf, w.boxes[s])
+        }
+        s = row.next
+    }
+}
+
+@inline
+fn World.bounds_of(w: World, row: ShapeRow, pose: Pose) -> Aabb {
+    match row.form {
+        .Hull => hull_bounds(w.solids[row.at].hull, pose)
+        _ => {
+            let r = w.rounds.items[row.at]
+            line_bounds(pose.apply(r.a), pose.apply(r.b), r.radius)
+        }
+    }
+}
+
+/// A moving kinematic body keeps what it touches awake.
+fn World.stir_touching(mut w: World, i: u32) {
+    let at = w.net.nodes[i].contacts
+    while at != 0 {
+        let e = (at - 1) >> 1
+        let side = (at - 1) & 1
+        if w.net.contacts[e].binds {
+            let other = if side == 0 { w.net.contacts[e].b } else { w.net.contacts[e].a }
+            if w.net.is_awake(other) { w.net.islands[w.net.nodes[other].island].stirred = w.count } else { w.changed.push(other) }
+        }
+        at = w.net.contacts[e].next[side]
+    }
+}
+
+/// Stops fast bodies at the first thing they would pass through: static shapes, and for bullets
+/// everything but other bullets.
+fn World.sweep_fast(mut w: World, dt: f32) {
+    for k in 0..w.fast.len() {
+        if (w.bodies[w.fast[k]].flags & BULLET) == 0 { w.sweep_body(w.fast[k], dt, 1) }
+    }
+    // Bullets see where the others ended up.
+    for k in 0..w.fast.len() {
+        if (w.bodies[w.fast[k]].flags & BULLET) != 0 { w.sweep_body(w.fast[k], dt, 3) }
+    }
+}
+
+fn World.sweep_body(mut w: World, i: u32, dt: f32, trees: u64) {
+    let b = w.bodies[i]
+    let base = b.c0
+    let sweep = Sweep { local: b.local, c0: math.Vec3.ZERO, c1: b.center.sub(base), q0: b.q0, q1: b.pose.q }
+    let first: f32 = 1.0
+    let s = w.body_rows[i].first
+    while s != physics.NONE {
+        let row = w.shapes[s]
+        let mine = s
+        s = row.next
+        if (row.flags & SENSOR) != 0 { continue }
+        let start = sweep.pose_at(0.0)
+        let end = sweep.pose_at(1.0)
+        let from = w.bounds_of(row, start)
+        let to = w.bounds_of(row, end)
+        let way = physics.Bounds.union<Aabb>(from, to)
+        way = Aabb { lo: way.lo.add(base), hi: way.hi.add(base) }
+        w.found.clear()
+        for t in 0..trees { w.trees[t].query(way, mut w.found) }
+        for f in 0..w.found.len() {
+            let o = w.found[f]
+            let other = w.shapes[o]
+            if other.body == i || (other.flags & SENSOR) != 0 || !row.filter.accepts(other.filter) { continue }
+            let ob = w.bodies[other.body]
+            if (ob.flags & BULLET) != 0 || w.is_joined(i, other.body) { continue }
+            let still = Sweep { local: ob.local, c0: ob.center.sub(base), c1: ob.center.sub(base), q0: ob.pose.q, q1: ob.pose.q }
+            if w.first_touch_of(other, still, row, sweep, first) is .Some(t) {
+                if t > 0.0 {
+                    first = t
+                } else {
+                    // It overlapped already; only its core must not get through.
+                    let e = w.extent_of(row.form, row.at, .None)
+                    let core = Few.point(e.center)
+                    let r = 0.25 * e.least
+                    let again = if other.form is .Hull {
+                        first_touch<Hull, Few>(w.solids[other.at].hull, 0.0, still, core, r, sweep, first)
+                    } else {
+                        let o = w.rounds.items[other.at]
+                        first_touch<Few, Few>(Few.line(o.a, o.b), o.radius, still, core, r, sweep, first)
+                    }
+                    if again is .Some(u) { if u > 0.0 { first = u } }
+                }
+            }
+        }
+    }
+    if first < 1.0 {
+        let at = sweep.pose_at(first)
+        b.pose = Pose { p: at.p.add(base), q: at.q }
+        b.center = mix(sweep.c0, sweep.c1, first).add(base)
+        // The body did not fall for the whole step.
+        b.v = along(b.v, -(1.0 - first) * dt * b.gravity_scale, w.def.gravity)
+        if (b.flags & ROUND) == 0 { b.inv.inertia = w.body_rows[i].inverse.turned(b.pose.q) }
+    }
+    b.c0 = b.center
+    b.q0 = b.pose.q
+    w.bodies[i] = b
+    w.fit_boxes(i)
+}
+
+/// [[first_touch]] of two shapes, whatever they are.
+fn World.first_touch_of(w: World, a: ShapeRow, sa: Sweep, b: ShapeRow, sb: Sweep, limit: f32) -> Option<f32> {
+    if a.form is .Hull {
+        if b.form is .Hull { return first_touch<Hull, Hull>(w.solids[a.at].hull, 0.0, sa, w.solids[b.at].hull, 0.0, sb, limit) }
+        let r = w.rounds.items[b.at]
+        return first_touch<Hull, Few>(w.solids[a.at].hull, 0.0, sa, r.few(), r.radius, sb, limit)
+    }
+    let r = w.rounds.items[a.at]
+    if b.form is .Hull { return first_touch<Few, Hull>(r.few(), r.radius, sa, w.solids[b.at].hull, 0.0, sb, limit) }
+    let s = w.rounds.items[b.at]
+    first_touch<Few, Few>(r.few(), r.radius, sa, s.few(), s.radius, sb, limit)
+}
+
+@inline
+fn Round.few(r: Round) -> Few { if r.a == r.b { Few.point(r.a) } else { Few.line(r.a, r.b) } }
+
+/// Whether two shapes overlap, `b` at `at` in the frame of `a`.
+fn World.do_overlap(w: World, a: ShapeRow, b: ShapeRow, at: Pose) -> bool {
+    if a.form is .Hull {
+        if b.form is .Hull { return distance<Hull, Hull>(w.solids[a.at].hull, w.solids[b.at].hull, at).distance <= 0.0 }
+        let r = w.rounds.items[b.at]
+        return distance<Hull, Few>(w.solids[a.at].hull, r.few(), at).distance <= r.radius
+    }
+    let r = w.rounds.items[a.at]
+    if b.form is .Hull { return distance<Few, Hull>(r.few(), w.solids[b.at].hull, at).distance <= r.radius }
+    let s = w.rounds.items[b.at]
+    distance<Few, Few>(r.few(), s.few(), at).distance <= r.radius + s.radius
+}
+
+/// Splits one island and puts those to sleep in which nothing moved for long enough.
+fn World.rest(mut w: World) {
+    for k in 0..w.changed.len() { w.wake_slot(w.changed[k]) }
+    w.gone.clear()
+    for k in 0..w.net.awake.len() {
+        let i = w.net.awake[k]
+        let island = w.net.nodes[i].island
+        if w.net.islands[island].head == i && w.net.islands[island].stirred != w.count && w.net.islands[island].cuts == 0 {
+            if w.bodies[i].sleep_time >= physics.TIME_TO_SLEEP { w.gone.push(island) }
+        }
+    }
+    for k in 0..w.gone.len() {
+        let i = w.net.islands[w.gone[k]].head
+        while i != physics.NONE {
+            w.bodies[i].v = math.Vec3.ZERO
+            w.bodies[i].w = math.Vec3.ZERO
+            w.events.fell_asleep.push(physics.BodyId.of(w.body_slots, i))
+            i = w.net.next_of(i)
+        }
+        w.net.sleep_island(w.gone[k])
+    }
+    if w.split != physics.NONE { w.net.split_island(w.split) }
+}
+
+/// Finds what each sensor overlaps now and reports the difference.
+fn World.sense(mut w: World) {
+    for k in 0..w.sensors.len() {
+        let i = w.sensors[k].shape
+        let row = w.shapes[i]
+        let pose = w.bodies[row.body].pose
+        w.found.clear()
+        let area = w.bounds_of(row, pose)
+        w.trees[1].query(area, mut w.found)
+        w.trees[2].query(area, mut w.found)
+        w.seen.clear()
+        if w.found.len() > 0 {
+            for f in 0..w.found.len() {
+                let o = w.found[f]
+                let other = w.shapes[o]
+                if other.body == row.body || (other.flags & (SENSOR | SENSED)) != SENSED || !row.filter.accepts(other.filter) { continue }
+                if w.do_overlap(row, other, pose.to(w.bodies[other.body].pose)) { insert_sorted(mut w.seen, physics.ShapeId.of(w.shape_slots, o)) }
+            }
+        }
+        let id = physics.ShapeId.of(w.shape_slots, i)
+        for s in w.seen {
+            if !w.sensors[k].inside.contains(s) { w.events.sensor_begins.push(ShapePair { a: id, b: s }) }
+        }
+        for s in w.sensors[k].inside {
+            if !w.seen.contains(s) { w.events.sensor_ends.push(ShapePair { a: id, b: s }) }
+        }
+        std.mem.swap(mut w.sensors[k].inside, mut w.seen)
+    }
+}
+
+fn insert_sorted(mut v: Vec<physics.ShapeId>, x: physics.ShapeId) {
+    v.push(x)
+    let i = v.len() - 1
+    while i > 0 && v[i - 1].index() > x.index() {
+        v[i] = v[i - 1]
+        i -= 1
+    }
+    v[i] = x
+}

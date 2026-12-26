@@ -1,0 +1,16 @@
+/// 3D rigid bodies: spheres, capsules, boxes and convex hulls with stacking, joints, sensors,
+/// events, ray casts and continuous collision. Caller-driven fixed steps, no host access, no
+/// allocation once warm. Based on Box3D by Erin Catto.
+Package {
+    name: "physics3"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "physics" }
+    ]
+    batches: [
+        Batch { name: "physics3", include: ["physics3/*.blood"], exclude: ["physics3/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["physics3/*_tests.blood"] }
+    ]
+}

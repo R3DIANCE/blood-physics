@@ -1,0 +1,8 @@
+.blood/
+build/
+target/
+*.exe
+*.pdb
+*.lib
+*.exp
+__pycache__/

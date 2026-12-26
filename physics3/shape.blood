@@ -1,0 +1,139 @@
+/// The shapes, their mass and their bounds.
+/// Mass formulas follow Box3D by Erin Catto (MIT); see THIRD_PARTY.md.
+namespace physics3
+
+/// A hull kept in a world. 8 bytes.
+@derive(Copy, Eq, Hash, Show)
+pub struct HullId {
+    priv slot: u32 = 0xFFFF_FFFF
+    priv gen: u32 = 0
+}
+
+/// A handle that names nothing.
+pub const HullId.NONE: HullId = HullId { slot: 0xFFFF_FFFF, gen: 0 }
+
+/// What a shape on a body looks like, in the body's own frame. Sizes are in metres.
+@derive(Copy, Eq)
+pub enum Shape {
+    Sphere { center: math.Vec3, radius: f32 }
+    /// A line from `a` to `b`, thickened by `radius`.
+    Capsule { a: math.Vec3, b: math.Vec3, radius: f32 }
+    /// Twice `half` along each axis of `at`. Equal boxes share their data.
+    Box { half: math.Vec3, at: Pose }
+    /// A convex solid from [[World.add_hull]].
+    Hull(HullId)
+}
+
+/// A sphere around the body's origin.
+pub fn sphere(radius: f32) -> Shape { .Sphere { center: math.Vec3.ZERO, radius: radius } }
+
+/// A line from `a` to `b`, thickened by `radius`.
+pub fn capsule(a: math.Vec3, b: math.Vec3, radius: f32) -> Shape { .Capsule { a: a, b: b, radius: radius } }
+
+/// A box around the body's origin, twice these sizes.
+pub fn box(half_x: f32, half_y: f32, half_z: f32) -> Shape { .Box { half: vec(half_x, half_y, half_z), at: Pose {} } }
+
+/// A box somewhere else on the body.
+pub fn box_at(half_x: f32, half_y: f32, half_z: f32, at: Pose) -> Shape { .Box { half: vec(half_x, half_y, half_z), at: at } }
+
+/// Why a shape cannot be used, if so. A hull was checked when it was built; whether the world still
+/// has it is not checked here.
+pub fn Shape.check(s: Shape) fails { physics.Refused } {
+    match s {
+        .Sphere { center, radius } => {
+            if !is_sane(center) || !physics.is_within(radius, physics.HUGE) { fail .BadNumber }
+            if radius < physics.SLOP { fail .BadShape }
+        }
+        .Capsule { a, b, radius } => {
+            if !is_sane(a) || !is_sane(b) || !physics.is_within(radius, physics.HUGE) { fail .BadNumber }
+            if radius < physics.SLOP || a.distance_sq(b) <= physics.SLOP * physics.SLOP { fail .BadShape }
+        }
+        .Box { half, at } => {
+            if !is_sane(half) || !is_pose(at) { fail .BadNumber }
+            if half.x < physics.SLOP || half.y < physics.SLOP || half.z < physics.SLOP { fail .BadShape }
+        }
+        .Hull(_) => {}
+    }
+}
+
+/// Mass, centre of mass and the inertia about that centre.
+@derive(Copy, Eq)
+pub struct Mass {
+    pub mass: f32 = 0.0
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub inertia: Inertia = Inertia {}
+}
+
+fn sphere_mass(center: math.Vec3, radius: f32, density: f32) -> Mass {
+    let m = density * 4.18879020 * radius * radius * radius
+    let i = 0.4 * m * radius * radius
+    Mass { mass: m, center: center, inertia: Inertia { xx: i, yy: i, zz: i } }
+}
+
+fn capsule_mass(a: math.Vec3, b: math.Vec3, radius: f32, density: f32) -> Mass {
+    let length = norm(b.sub(a))
+    let rr = radius * radius
+    let tube = density * 3.14159265 * rr * length
+    let ball = density * 4.18879020 * rr * radius
+    // About the axis, and across it: the half balls sit at the ends, their centres 3/8 r further out.
+    let axial = tube * 0.5 * rr + ball * 0.4 * rr
+    let h = 0.5 * length
+    let side = tube * (length * length / 12.0 + 0.25 * rr) + ball * (0.4 * rr + h * h + 0.75 * h * radius)
+    let u = unit(b.sub(a))
+    let d = axial - side
+    Mass {
+        mass: tube + ball, center: mix(a, b, 0.5),
+        inertia: Inertia {
+            xx: side + d * u.x * u.x, yy: side + d * u.y * u.y, zz: side + d * u.z * u.z, xy: d * u.x * u.y, xz: d * u.x * u.z,
+            yz: d * u.y * u.z,
+        },
+    }
+}
+
+/// The tight box around a solid between `a` and `b` with a radius.
+@inline
+fn line_bounds(a: math.Vec3, b: math.Vec3, radius: f32) -> Aabb { Aabb { lo: low(a, b), hi: high(a, b) }.grow(radius) }
+
+@inline
+fn hull_bounds(h: Hull, at: Pose) -> Aabb {
+    let r = Turn.new(at.q)
+    // The rows of the rotation, that is the world axes in the hull's frame.
+    let rows = [vec(r.x.x, r.y.x, r.z.x), vec(r.x.y, r.y.y, r.z.y), vec(r.x.z, r.y.z, r.z.z)]
+    let lo: [f32; 3] = [0.0; 3]
+    let hi: [f32; 3] = [0.0; 3]
+    for a in 0..3u64 {
+        let least = std.f32.MAX
+        let most = -std.f32.MAX
+        for k in 0..h.eights.len() {
+            let s = physics.load(h.eights[k].x) * physics.wide(rows[a].x) + physics.load(h.eights[k].y) * physics.wide(rows[a].y) + physics.load(h.eights[k].z) * physics.wide(rows[a].z)
+            least = physics.least(least, s.reduce_min())
+            most = physics.most(most, s.reduce_max())
+        }
+        lo[a] = least
+        hi[a] = most
+    }
+    Aabb { lo: vec(lo[0], lo[1], lo[2]).add(at.p), hi: vec(hi[0], hi[1], hi[2]).add(at.p) }
+}
+
+/// The point of the line from `a` to `b` closest to `v`.
+@inline
+fn nearest_on(a: math.Vec3, b: math.Vec3, v: math.Vec3) -> math.Vec3 {
+    let e = b.sub(a)
+    let ee = e.dot(e)
+    if ee <= 0.0 { return a }
+    along(a, physics.within(v.sub(a).dot(e) / ee, 0.0, 1.0), e)
+}
+
+/// The middle of the shape, and how far its surface is from there at least and from `from` at most.
+@derive(Copy)
+struct Extent { center: math.Vec3, least: f32, most: f32 }
+
+fn round_extent(r: Round, from: math.Vec3) -> Extent {
+    Extent { center: mix(r.a, r.b, 0.5), least: r.radius, most: physics.most(norm(r.a.sub(from)), norm(r.b.sub(from))) + r.radius }
+}
+
+fn Hull.extent(h: Hull, from: math.Vec3) -> Extent {
+    let far: f32 = 0.0
+    for v in h.points { far = physics.most(far, v.distance_sq(from)) }
+    Extent { center: h.center, least: h.inner, most: far.sqrt() }
+}

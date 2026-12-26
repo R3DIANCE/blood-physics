@@ -1,0 +1,340 @@
+/// The shapes, their mass and their bounds.
+/// Mass formulas and hull tolerances follow Box2D by Erin Catto (MIT); see THIRD_PARTY.md.
+namespace physics2
+
+/// The most corners a polygon can have.
+pub const MAX_CORNERS: u64 = 8
+
+/// A convex polygon with up to 8 corners, counterclockwise, optionally with rounded edges.
+/// Make one with [[box]], [[polygon]] or their variants.
+@derive(Copy, Eq)
+pub struct Polygon {
+    // Each coordinate on its own, so that eight edges are tested at once. Unused places repeat the
+    // last corner.
+    priv vx: [f32; 8] = [0.0; 8]
+    priv vy: [f32; 8] = [0.0; 8]
+    /// The outward normal of the edge from corner `i` to the next.
+    priv nx: [f32; 8] = [0.0; 8]
+    priv ny: [f32; 8] = [0.0; 8]
+    priv center: math.Vec2 = math.Vec2.ZERO
+    priv radius: f32 = 0.0
+    priv count: u32 = 0
+}
+
+@inline
+pub fn Polygon.len(p: Polygon) -> u64 { p.count.to_u64() }
+@inline
+pub fn Polygon.corner(p: Polygon, i: u64) -> math.Vec2 { vec(p.vx[i], p.vy[i]) }
+@inline
+pub fn Polygon.normal(p: Polygon, i: u64) -> math.Vec2 { vec(p.nx[i], p.ny[i]) }
+/// How far the edges are rounded outwards.
+@inline
+pub fn Polygon.rounding(p: Polygon) -> f32 { p.radius }
+
+/// What a shape on a body looks like, in the body's own frame. Sizes are in metres.
+@derive(Copy, Eq)
+pub enum Shape {
+    Circle { center: math.Vec2, radius: f32 }
+    /// A line from `a` to `b`, thickened by `radius`.
+    Capsule { a: math.Vec2, b: math.Vec2, radius: f32 }
+    Polygon(Polygon)
+    /// A line that collides on both sides. It has no mass.
+    Segment { a: math.Vec2, b: math.Vec2 }
+    /// One link of a chain, from [[World.add_chain]]. It collides on its right side only and knows
+    /// its neighbours, so that bodies slide over the joints between links without catching.
+    Link { before: math.Vec2, a: math.Vec2, b: math.Vec2, after: math.Vec2 }
+}
+
+/// A circle around the body's origin.
+pub fn circle(radius: f32) -> Shape { .Circle { center: math.Vec2.ZERO, radius: radius } }
+
+/// A line from `a` to `b`, thickened by `radius`.
+pub fn capsule(a: math.Vec2, b: math.Vec2, radius: f32) -> Shape { .Capsule { a: a, b: b, radius: radius } }
+
+pub fn segment(a: math.Vec2, b: math.Vec2) -> Shape { .Segment { a: a, b: b } }
+
+/// A box around the body's origin, `2 * half_width` by `2 * half_height`.
+pub fn box(half_width: f32, half_height: f32) -> Shape { rounded_box(half_width, half_height, 0.0) }
+
+/// A box whose edges are moved out by `radius`, which rounds its corners.
+pub fn rounded_box(half_width: f32, half_height: f32, radius: f32) -> Shape {
+    box_at(half_width, half_height, Pose {}, radius)
+}
+
+/// A box somewhere else on the body.
+pub fn box_at(half_width: f32, half_height: f32, at: Pose, radius: f32) -> Shape {
+    let c = [vec(-half_width, -half_height), vec(half_width, -half_height), vec(half_width, half_height), vec(-half_width, half_height)]
+    let p = Polygon { center: at.p, radius: radius, count: 4 }
+    let n = [vec(0.0, -1.0), vec(1.0, 0.0), vec(0.0, 1.0), vec(-1.0, 0.0)]
+    for i in 0..8u64 {
+        let k = if i < 4 { i } else { 3 }
+        let v = at.apply(c[k])
+        let m = at.q.apply(n[k])
+        p.vx[i] = v.x
+        p.vy[i] = v.y
+        p.nx[i] = m.x
+        p.ny[i] = m.y
+    }
+    .Polygon(p)
+}
+
+/// The convex hull of 3 to 8 points. Points that lie on an edge of the others are left out.
+pub fn polygon(points: [math.Vec2]) -> Shape fails { physics.Refused } { rounded_polygon(points, 0.0)? }
+
+/// [[polygon]] with edges moved out by `radius`.
+pub fn rounded_polygon(points: [math.Vec2], radius: f32) -> Shape fails { physics.Refused } {
+    let (hull, n) = hull_of(points)?
+    let p = Polygon { radius: radius, count: n.to_u32() }
+    for i in 0..8u64 {
+        let k = if i < n { i } else { n - 1 }
+        let e = hull[(k + 1) % n].sub(hull[k])
+        let m = right_of(unit(e))
+        p.vx[i] = hull[k].x
+        p.vy[i] = hull[k].y
+        p.nx[i] = m.x
+        p.ny[i] = m.y
+    }
+    p.center = polygon_center(p)
+    let s = Shape.Polygon(p)
+    s.check()?
+    s
+}
+
+/// Gift wrapping: from each corner to the one with no point further right. Close points and
+/// corners that hardly bend are dropped.
+fn hull_of(points: [math.Vec2]) -> ([math.Vec2; 8], u64) fails { physics.Refused } {
+    let out: [math.Vec2; 8] = [math.Vec2.ZERO; 8]
+    if points.len() < 3 || points.len() > MAX_CORNERS { fail .BadShape }
+    let ps: [math.Vec2; 8] = [math.Vec2.ZERO; 8]
+    let n: u64 = 0
+    for v in points {
+        if !is_sane(v) { fail .BadNumber }
+        let is_new = true
+        for j in 0..n {
+            if v.distance_sq(ps[j]) < 0.25 * physics.SLOP * physics.SLOP { is_new = false }
+        }
+        if is_new {
+            ps[n] = v
+            n += 1
+        }
+    }
+    if n < 3 { fail .BadShape }
+    // The lowest point, the leftmost of those, is a corner for certain.
+    let first: u64 = 0
+    for i in 1..n {
+        if ps[i].y < ps[first].y || (ps[i].y == ps[first].y && ps[i].x < ps[first].x) { first = i }
+    }
+    let count: u64 = 0
+    let at = first
+    loop {
+        out[count] = ps[at]
+        count += 1
+        let next = if at == 0 { 1 } else { 0u64 }
+        for i in 0..n {
+            if i == at || i == next { continue }
+            let e = ps[next].sub(ps[at])
+            let d = ps[i].sub(ps[at])
+            let side = cross(e, d)
+            if side < 0.0 || (side == 0.0 && d.length_sq() > e.length_sq()) { next = i }
+        }
+        at = next
+        if at == first || count == n { break }
+    }
+    // Drop corners that lie nearly on the line between their neighbours.
+    let i: u64 = 0
+    while i < count && count >= 3 {
+        let a = out[(i + count - 1) % count]
+        let b = out[i]
+        let c = out[(i + 1) % count]
+        if cross(b.sub(a), unit(c.sub(a))) <= 2.0 * physics.SLOP {
+            for j in i..count - 1 { out[j] = out[j + 1] }
+            count -= 1
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    if count < 3 { fail .BadShape }
+    (out, count)
+}
+
+fn polygon_center(p: Polygon) -> math.Vec2 {
+    let r = p.corner(0)
+    let sum = math.Vec2.ZERO
+    let area: f32 = 0.0
+    for i in 1..p.len() - 1 {
+        let e1 = p.corner(i).sub(r)
+        let e2 = p.corner(i + 1).sub(r)
+        let a = 0.5 * cross(e1, e2)
+        sum = along(sum, a / 3.0, e1.add(e2))
+        area += a
+    }
+    along(r, 1.0 / area, sum)
+}
+
+/// Why a shape cannot be used, if so.
+pub fn Shape.check(s: Shape) fails { physics.Refused } {
+    match s {
+        .Circle { center, radius } => {
+            if !is_sane(center) || !physics.is_within(radius, physics.HUGE) { fail .BadNumber }
+            if radius < physics.SLOP { fail .BadShape }
+        }
+        .Capsule { a, b, radius } => {
+            if !is_sane(a) || !is_sane(b) || !physics.is_within(radius, physics.HUGE) { fail .BadNumber }
+            if radius < physics.SLOP || a.distance_sq(b) <= physics.SLOP * physics.SLOP { fail .BadShape }
+        }
+        .Segment { a, b } => {
+            if !is_sane(a) || !is_sane(b) { fail .BadNumber }
+            if a.distance_sq(b) <= physics.SLOP * physics.SLOP { fail .BadShape }
+        }
+        .Link { before, a, b, after } => {
+            if !is_sane(a) || !is_sane(b) || !is_sane(before) || !is_sane(after) { fail .BadNumber }
+            if a.distance_sq(b) <= physics.SLOP * physics.SLOP { fail .BadShape }
+        }
+        .Polygon(p) => {
+            if !physics.is_within(p.radius, physics.HUGE) || !is_sane(p.center) { fail .BadNumber }
+            if p.radius < 0.0 || p.count < 3 { fail .BadShape }
+            for i in 0..p.len() {
+                if !is_sane(p.corner(i)) || !is_sane(p.normal(i)) { fail .BadNumber }
+                let next = if i + 1 < p.len() { i + 1 } else { 0u64 }
+                if p.corner(i).distance_sq(p.corner(next)) < 0.25 * physics.SLOP * physics.SLOP { fail .BadShape }
+                // A flat box has corners apart but no inside.
+                if p.normal(i).dot(p.corner(i).sub(p.center)) < physics.SLOP { fail .BadShape }
+            }
+        }
+    }
+}
+
+/// Mass, centre of mass and the moment of inertia about that centre.
+@derive(Copy, Eq)
+pub struct Mass {
+    pub mass: f32 = 0.0
+    pub center: math.Vec2 = math.Vec2.ZERO
+    pub inertia: f32 = 0.0
+}
+
+/// The mass of a shape made of a material of `density` kilograms per square metre.
+pub fn Shape.mass(s: Shape, density: f32) -> Mass {
+    match s {
+        .Circle { center, radius } => {
+            let m = density * 3.14159265 * radius * radius
+            Mass { mass: m, center: center, inertia: m * 0.5 * radius * radius }
+        }
+        .Capsule { a, b, radius } => {
+            let length = norm(b.sub(a))
+            let disc = density * 3.14159265 * radius * radius
+            let middle = density * 2.0 * radius * length
+            // The centre of a half disc, from its flat side.
+            let lc = 4.0 * radius / (3.0 * 3.14159265)
+            let h = 0.5 * length
+            let ends = disc * (0.5 * radius * radius + h * h + 2.0 * h * lc)
+            Mass {
+                mass: disc + middle, center: mix(a, b, 0.5),
+                inertia: ends + middle * (4.0 * radius * radius + length * length) / 12.0,
+            }
+        }
+        .Polygon(p) => polygon_mass(p, density)
+        .Segment { a, b } | .Link { a, b, .. } => Mass { mass: 0.0, center: mix(a, b, 0.5), inertia: 0.0 }
+    }
+}
+
+fn polygon_mass(p: Polygon, density: f32) -> Mass {
+    let v: [math.Vec2; 8] = [math.Vec2.ZERO; 8]
+    let n = p.len()
+    for i in 0..n {
+        v[i] = p.corner(i)
+        // Rounded edges are counted by pushing the corners out.
+        if p.radius > 0.0 { v[i] = along(v[i], 1.412 * p.radius, unit(p.normal((i + n - 1) % n).add(p.normal(i)))) }
+    }
+    let r = v[0]
+    let sum = math.Vec2.ZERO
+    let area: f32 = 0.0
+    let inertia: f32 = 0.0
+    for i in 1..n - 1 {
+        let e1 = v[i].sub(r)
+        let e2 = v[i + 1].sub(r)
+        let d = cross(e1, e2)
+        area += 0.5 * d
+        sum = along(sum, 0.5 * d / 3.0, e1.add(e2))
+        let x2 = e1.x * e1.x + e2.x * e1.x + e2.x * e2.x
+        let y2 = e1.y * e1.y + e2.y * e1.y + e2.y * e2.y
+        inertia += (0.25 / 3.0 * d) * (x2 + y2)
+    }
+    let c = sum.scale(1.0 / area)
+    let mass = density * area
+    Mass { mass: mass, center: r.add(c), inertia: density * inertia - mass * c.dot(c) }
+}
+
+/// The tight box around the shape at `at`.
+pub fn Shape.bounds(s: Shape, at: Pose) -> Aabb {
+    match s {
+        .Circle { center, radius } => Aabb.around(at.apply(center), vec(radius, radius))
+        .Capsule { a, b, radius } => line_bounds(at.apply(a), at.apply(b), radius)
+        .Segment { a, b } | .Link { a, b, .. } => line_bounds(at.apply(a), at.apply(b), 0.0)
+        .Polygon(p) => polygon_bounds(p, at)
+    }
+}
+
+@inline
+fn line_bounds(a: math.Vec2, b: math.Vec2, radius: f32) -> Aabb { Aabb { lo: low(a, b), hi: high(a, b) }.grow(radius) }
+
+@inline
+fn polygon_bounds(p: Polygon, at: Pose) -> Aabb {
+    let lo = at.apply(p.corner(0))
+    let hi = lo
+    for i in 1..p.len() {
+        let v = at.apply(p.corner(i))
+        lo = low(lo, v)
+        hi = high(hi, v)
+    }
+    Aabb { lo: lo, hi: hi }.grow(p.radius)
+}
+
+/// Whether the local point `v` is inside.
+pub fn Shape.has_point(s: Shape, v: math.Vec2) -> bool {
+    match s {
+        .Circle { center, radius } => v.distance_sq(center) <= radius * radius
+        .Capsule { a, b, radius } => nearest_on(a, b, v).distance_sq(v) <= radius * radius
+        .Polygon(p) => {
+            for i in 0..p.len() {
+                if p.normal(i).dot(v.sub(p.corner(i))) > p.radius { return false }
+            }
+            p.radius == 0.0 || distance(p.outline(), Outline.point(v), Pose {}).distance <= p.radius
+        }
+        .Segment { .. } | .Link { .. } => false
+    }
+}
+
+/// The point of the line from `a` to `b` closest to `v`.
+@inline
+fn nearest_on(a: math.Vec2, b: math.Vec2, v: math.Vec2) -> math.Vec2 {
+    let e = b.sub(a)
+    let ee = e.dot(e)
+    if ee <= 0.0 { return a }
+    along(a, physics.within(v.sub(a).dot(e) / ee, 0.0, 1.0), e)
+}
+
+/// The middle of the shape, and how far its surface is from there at least and from `from` at most.
+@derive(Copy)
+struct Extent { center: math.Vec2, least: f32, most: f32 }
+
+fn Shape.extent(s: Shape, from: math.Vec2) -> Extent {
+    match s {
+        .Circle { center, radius } => Extent { center: center, least: radius, most: norm(center.sub(from)) + radius }
+        .Capsule { a, b, radius } => Extent {
+            center: mix(a, b, 0.5), least: radius, most: physics.most(norm(a.sub(from)), norm(b.sub(from))) + radius,
+        }
+        .Segment { a, b } | .Link { a, b, .. } => Extent {
+            center: mix(a, b, 0.5), least: 0.0, most: physics.most(norm(a.sub(from)), norm(b.sub(from))),
+        }
+        .Polygon(p) => {
+            let near = physics.HUGE
+            let far: f32 = 0.0
+            for i in 0..p.len() {
+                near = physics.least(near, p.normal(i).dot(p.corner(i).sub(p.center)))
+                far = physics.most(far, norm(p.corner(i).sub(from)))
+            }
+            Extent { center: p.center, least: near + p.radius, most: far + p.radius }
+        }
+    }
+}

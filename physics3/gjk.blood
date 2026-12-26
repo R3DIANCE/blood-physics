@@ -1,0 +1,343 @@
+/// Distances between convex solids, sweeps and times of impact.
+/// The distance is GJK; the closest point of a triangle follows Christer Ericson's description of
+/// the regions. Sweeps advance by the distance over the fastest approach, which cannot step past a
+/// contact.
+namespace physics3
+
+/// Anything convex that can say which of its points is furthest in a direction.
+trait Cloud {
+    fn furthest(c: Self, d: math.Vec3) -> u64;
+    fn at(c: Self, i: u64) -> math.Vec3;
+    /// The furthest distance of a point from `v`.
+    fn reach(c: Self, v: math.Vec3) -> f32;
+}
+
+/// Up to eight points: a sphere's centre, a capsule's line or the corners of a box.
+@derive(Copy)
+struct Few {
+    p: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    n: u32 = 0
+}
+
+fn Few.point(v: math.Vec3) -> Few {
+    let f = Few { n: 1 }
+    f.p[0] = v
+    f
+}
+
+fn Few.line(a: math.Vec3, b: math.Vec3) -> Few {
+    let f = Few { n: 2 }
+    f.p[0] = a
+    f.p[1] = b
+    f
+}
+
+fn Few.box(half: math.Vec3, at: Pose) -> Few {
+    let f = Few { n: 8 }
+    for i in 0..8u64 {
+        f.p[i] = at.apply(vec(if (i & 1) != 0 { half.x } else { -half.x }, if (i & 2) != 0 { half.y } else { -half.y }, if (i & 4) != 0 { half.z } else { -half.z }))
+    }
+    f
+}
+
+impl Cloud for Few {
+    @inline
+    fn furthest(c: Few, d: math.Vec3) -> u64 {
+        let best: u64 = 0
+        let value = c.p[0].dot(d)
+        for i in 1..c.n.to_u64() {
+            let v = c.p[i].dot(d)
+            if v > value {
+                value = v
+                best = i
+            }
+        }
+        best
+    }
+    @inline
+    fn at(c: Few, i: u64) -> math.Vec3 { c.p[i] }
+    fn reach(c: Few, v: math.Vec3) -> f32 {
+        let far: f32 = 0.0
+        for i in 0..c.n { far = physics.most(far, c.p[i].distance_sq(v)) }
+        far.sqrt()
+    }
+}
+
+impl Cloud for Hull {
+    @inline
+    fn furthest(c: Hull, d: math.Vec3) -> u64 { c.support(d) }
+    @inline
+    fn at(c: Hull, i: u64) -> math.Vec3 { c.points[i] }
+    fn reach(c: Hull, v: math.Vec3) -> f32 { c.extent(v).most }
+}
+
+/// A point of A minus a point of B, and its share in the closest point.
+@derive(Copy)
+struct Corner {
+    a: math.Vec3 = math.Vec3.ZERO
+    b: math.Vec3 = math.Vec3.ZERO
+    w: math.Vec3 = math.Vec3.ZERO
+    share: f32 = 1.0
+    ia: u32 = 0
+    ib: u32 = 0
+}
+
+@derive(Copy)
+struct Simplex { v: [Corner; 4], n: u32 }
+
+/// The shares of the corners of a triangle in its point closest to the origin; 0 for corners that
+/// do not matter.
+fn triangle_shares(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> (f32, f32, f32) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let d1 = -ab.dot(a)
+    let d2 = -ac.dot(a)
+    if d1 <= 0.0 && d2 <= 0.0 { return (1.0, 0.0, 0.0) }
+    let d3 = -ab.dot(b)
+    let d4 = -ac.dot(b)
+    if d3 >= 0.0 && d4 <= d3 { return (0.0, 1.0, 0.0) }
+    let d5 = -ab.dot(c)
+    let d6 = -ac.dot(c)
+    if d6 >= 0.0 && d5 <= d6 { return (0.0, 0.0, 1.0) }
+    // Areas from the normal, which is more exact than from the products above.
+    let n = ab.cross(ac)
+    let vc = n.dot(a.cross(b))
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let t = d1 / (d1 - d3)
+        return (1.0 - t, t, 0.0)
+    }
+    let vb = n.dot(c.cross(a))
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let t = d2 / (d2 - d6)
+        return (1.0 - t, 0.0, t)
+    }
+    let va = n.dot(b.cross(c))
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let t = (d4 - d3) / (d4 - d3 + (d5 - d6))
+        return (0.0, 1.0 - t, t)
+    }
+    let sum = va + vb + vc
+    if !(sum > 0.0) { return (1.0, 0.0, 0.0) }
+    let k = 1.0 / sum
+    (va * k, vb * k, vc * k)
+}
+
+/// Keeps the corners with a share. Returns their closest point to the origin.
+fn Simplex.reduce(mut s: Simplex, shares: [f32; 4]) -> math.Vec3 {
+    let n: u32 = 0
+    let p = math.Vec3.ZERO
+    for i in 0..s.n {
+        if shares[i] > 0.0 {
+            s.v[n] = s.v[i]
+            s.v[n].share = shares[i]
+            p = along(p, shares[i], s.v[i].w)
+            n += 1
+        }
+    }
+    s.n = n
+    p
+}
+
+/// Reduces the simplex to the part nearest the origin and returns that point. A simplex of four
+/// that is left whole contains the origin.
+fn Simplex.solve(mut s: Simplex) -> math.Vec3 {
+    let a = s.v[0].w
+    if s.n == 1 {
+        s.v[0].share = 1.0
+        return a
+    }
+    let b = s.v[1].w
+    if s.n == 2 {
+        let e = b.sub(a)
+        let ee = e.dot(e)
+        let t = if ee > 0.0 { physics.within(-a.dot(e) / ee, 0.0, 1.0) } else { 0.0 }
+        return s.reduce([1.0 - t, t, 0.0, 0.0])
+    }
+    let c = s.v[2].w
+    if s.n == 3 {
+        let (x, y, z) = triangle_shares(a, b, c)
+        return s.reduce([x, y, z, 0.0])
+    }
+    let d = s.v[3].w
+    let best = std.f32.MAX
+    let shares: [f32; 4] = [0.0; 4]
+    let is_outside = false
+    // The volume and the four volumes with the origin in place of a corner.
+    let whole = b.sub(a).dot(c.sub(a).cross(d.sub(a)))
+    let ab = a.sub(d)
+    let size = norm(b.sub(a)) * norm(c.sub(a)) * norm(ab)
+    let is_flat = !(whole.abs() > 1.0e-6 * size)
+    let faces = [(a, b, c, d, 0u64, 1u64, 2u64), (a, c, d, b, 0, 2, 3), (a, d, b, c, 0, 3, 1), (b, d, c, a, 1, 3, 2)]
+    for (p, q, r, other, i, j, k) in faces {
+        let n = q.sub(p).cross(r.sub(p))
+        let here = -n.dot(p)
+        let there = n.dot(other.sub(p))
+        // Beyond this face as seen from the fourth corner.
+        if is_flat || here * there <= 0.0 {
+            is_outside = true
+            let (x, y, z) = triangle_shares(p, q, r)
+            let v = p.scale(x).add(q.scale(y)).add(r.scale(z))
+            let vv = v.dot(v)
+            if vv < best {
+                best = vv
+                shares = [0.0; 4]
+                shares[i] = x
+                shares[j] = y
+                shares[k] = z
+            }
+        }
+    }
+    if !is_outside {
+        // The shares are the volumes opposite each corner.
+        let k = 1.0 / whole
+        let sb = k * a.neg().dot(c.sub(a).cross(d.sub(a)))
+        let sc = k * b.sub(a).dot(a.neg().cross(d.sub(a)))
+        let sd = k * b.sub(a).dot(c.sub(a).cross(a.neg()))
+        s.v[0].share = 1.0 - sb - sc - sd
+        s.v[1].share = sb
+        s.v[2].share = sc
+        s.v[3].share = sd
+        return math.Vec3.ZERO
+    }
+    s.reduce(shares)
+}
+
+/// How far two solids are apart, in the frame of the first. Radii are not taken off.
+@derive(Copy)
+struct Gap {
+    /// 0 when they overlap.
+    distance: f32 = 0.0
+    /// From A to B; zero when they overlap.
+    normal: math.Vec3 = math.Vec3.ZERO
+    a: math.Vec3 = math.Vec3.ZERO
+    b: math.Vec3 = math.Vec3.ZERO
+}
+
+fn distance<A: Cloud, B: Cloud>(a: A, b: B, b_at: Pose) -> Gap {
+    let turn = Turn.new(b_at.q)
+    let first = a.at(0)
+    let second = turn.apply(b.at(0)).add(b_at.p)
+    let s = Simplex { v: [Corner { a: first, b: second, w: first.sub(second) }, Corner {}, Corner {}, Corner {}], n: 1 }
+    let v = s.v[0].w
+    let overlaps = false
+    for _ in 0..32u64 {
+        let vv = v.dot(v)
+        // Closer than a thousandth of a millimetre counts as overlapping.
+        if vv < 1.0e-12 {
+            overlaps = true
+            break
+        }
+        let ia = a.furthest(v.neg())
+        let ib = b.furthest(turn.undo(v))
+        let pa = a.at(ia)
+        let pb = turn.apply(b.at(ib)).add(b_at.p)
+        let w = pa.sub(pb)
+        // No point is closer than this one along `v`, up to rounding.
+        if vv - v.dot(w) <= 1.0e-6 * vv { break }
+        let is_known = false
+        for i in 0..s.n {
+            if s.v[i].ia == ia && s.v[i].ib == ib { is_known = true }
+        }
+        if is_known { break }
+        let old = s
+        s.v[s.n] = Corner { a: pa, b: pb, w: w, ia: ia.to_u32(), ib: ib.to_u32() }
+        s.n += 1
+        let next = s.solve()
+        if s.n == 4 {
+            overlaps = true
+            break
+        }
+        // Rounding has taken over once the distance no longer shrinks.
+        if !(next.dot(next) < vv) {
+            s = old
+            break
+        }
+        v = next
+    }
+    let g = Gap {}
+    for i in 0..s.n {
+        g.a = along(g.a, s.v[i].share, s.v[i].a)
+        g.b = along(g.b, s.v[i].share, s.v[i].b)
+    }
+    if !overlaps {
+        g.distance = norm(v)
+        g.normal = unit(v.neg())
+    }
+    g
+}
+
+/// The way of a body's centre and rotation through a step.
+@derive(Copy)
+struct Sweep {
+    /// The centre of mass in the body's frame.
+    local: math.Vec3 = math.Vec3.ZERO
+    c0: math.Vec3 = math.Vec3.ZERO
+    c1: math.Vec3 = math.Vec3.ZERO
+    q0: math.Quat = math.Quat.IDENTITY
+    q1: math.Quat = math.Quat.IDENTITY
+}
+
+@inline
+fn Sweep.pose_at(s: Sweep, t: f32) -> Pose {
+    let q = quat_mix(s.q0, s.q1, t)
+    Pose { p: mix(s.c0, s.c1, t).sub(rotate(q, s.local)), q: q }
+}
+
+/// The largest turn in radians within the sweep, a little more than the truth.
+fn Sweep.turning(s: Sweep) -> f32 {
+    let k: f32 = if s.q0.dot(s.q1) < 0.0 { -1.0 } else { 1.0 }
+    let x = s.q1.x - k * s.q0.x
+    let y = s.q1.y - k * s.q0.y
+    let z = s.q1.z - k * s.q0.z
+    let w = s.q1.w - k * s.q0.w
+    // `quat_mix` turns fastest halfway, at 4 tan(angle / 4), and this chord is 2 sin(angle / 4). For
+    // the quarter of a half turn a step allows that is 2.04 times the chord.
+    2.2 * (x * x + y * y + z * z + w * w).sqrt()
+}
+
+/// The first moment in `0..=limit` when the solids are within their radii `ra` and `rb` of each
+/// other. `.None` if they never get that near, 0 if they start out overlapping.
+fn first_touch<A: Cloud, B: Cloud>(a: A, ra: f32, sa: Sweep, b: B, rb: f32, sb: Sweep, limit: f32) -> Option<f32> {
+    let target = physics.most(physics.SLOP, ra + rb - physics.SLOP)
+    let tolerance = 0.25 * physics.SLOP
+    let turning = sa.turning() * a.reach(sa.local) + sb.turning() * b.reach(sb.local)
+    let way = sb.c1.sub(sb.c0).sub(sa.c1.sub(sa.c0))
+    let t: f32 = 0.0
+    for _ in 0..48u64 {
+        let xa = sa.pose_at(t)
+        let g = distance<A, B>(a, b, xa.to(sb.pose_at(t)))
+        if g.distance <= target + tolerance { return .Some(t) }
+        // How fast the gap can close along the present normal.
+        let speed = turning - way.dot(rotate(xa.q, g.normal))
+        if speed <= 0.0 { return .None }
+        t += (g.distance - target) / speed
+        if t >= limit { return .None }
+    }
+    .Some(t)
+}
+
+/// Where something moving along a straight line first touches a shape.
+@derive(Copy)
+struct CastHit { fraction: f32, point: math.Vec3, normal: math.Vec3 }
+
+/// Moves `b` by `way` in the frame of `a`. `.None` for a miss. An overlap at the start is a hit at 0
+/// without a normal.
+fn cast_cloud<A: Cloud, B: Cloud>(a: A, ra: f32, b: B, rb: f32, b_at: Pose, way: math.Vec3, limit: f32) -> Option<CastHit> {
+    // It stops a little early, so that the next cast does not start in contact.
+    let target = ra + rb + physics.SLOP
+    let tolerance = 0.1 * physics.SLOP
+    let t: f32 = 0.0
+    for _ in 0..48u64 {
+        let g = distance<A, B>(a, b, Pose { p: along(b_at.p, t, way), q: b_at.q })
+        if g.distance <= ra + rb { return .Some(CastHit { fraction: t, normal: math.Vec3.ZERO, point: g.a }) }
+        let speed = -way.dot(g.normal)
+        // Along the surface or away from it.
+        if speed <= 0.0 { return .None }
+        if g.distance <= target + tolerance {
+            return .Some(CastHit { fraction: t, normal: g.normal, point: along(g.a, ra, g.normal) })
+        }
+        t += (g.distance - target) / speed
+        if t > limit { return .None }
+    }
+    .Some(CastHit { fraction: t, normal: math.Vec3.ZERO, point: along(b_at.p, t, way) })
+}

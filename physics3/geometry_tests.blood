@@ -1,0 +1,395 @@
+namespace physics3
+
+struct Dice { state: u64 }
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    std.hash.mix64(d.state)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { (d.next() >> 11) % n }
+fn Dice.unit(mut d: Dice) -> f32 { (d.next() >> 40).to_f32() / 16777216.0 }
+/// Between `lo` and `hi`.
+fn Dice.in(mut d: Dice, lo: f32, hi: f32) -> f32 { lo + d.unit() * (hi - lo) }
+fn Dice.spot(mut d: Dice, r: f32) -> math.Vec3 { vec(d.in(-r, r), d.in(-r, r), d.in(-r, r)) }
+fn Dice.quat(mut d: Dice) -> math.Quat { turn(d.spot(1.0), d.in(-3.1, 3.1)) }
+fn Dice.pose(mut d: Dice, r: f32) -> Pose { Pose { p: d.spot(r), q: d.quat() } }
+
+/// Random points in a cube; not every set makes a hull.
+fn some_hull(mut d: Dice, size: f32) -> Hull {
+    loop {
+        let points: Vec<math.Vec3> = []
+        for _ in 0..4 + d.below(20) { points.push(d.spot(size)) }
+        let r = try Hull.new(points)
+        if r is .Ok(h) { return move h }
+    }
+}
+
+fn near(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+
+/// What is wrong with a hull, seen from the points it was made from.
+fn Hull.flaw(h: Hull, points: Vec<math.Vec3>, tolerance: f32) -> str {
+    let (v, e, f) = (h.points.len(), h.edges.len() / 2, h.planes.len())
+    if v < 4 || v > MAX_CORNERS || v + f != e + 2 { return "corners ${v} edges ${e} faces ${f}" }
+    for i in 0..points.len() { if h.depth(points[i]) > tolerance { return "point ${i} is ${h.depth(points[i])} outside" } }
+    for i in 0..h.edges.len() {
+        let one = h.edges[i]
+        let two = h.edges[i ^ 1]
+        if one.face == two.face { return "edge ${i} has one face twice" }
+        if h.edges[one.next].from != two.from || h.edges[one.next].face != one.face { return "edge ${i} leads nowhere" }
+        let far = h.planes[one.face].gap(h.points[one.from])
+        if far.abs() > tolerance { return "corner ${one.from} is ${far} off face ${one.face}" }
+        // Convex across the edge.
+        let way = h.points[two.from].sub(h.points[one.from])
+        if h.planes[one.face].n.cross(h.planes[two.face].n).dot(way) <= 0.0 { return "edge ${i} is not convex" }
+    }
+    for i in 0..v { if h.edges[h.leaves[i]].from != i { return "corner ${i} has a wrong edge" } }
+    if !(h.volume > 0.0) || !(h.inner > 0.0) || h.depth(h.center) > -0.9 * h.inner { return "volume ${h.volume} inner ${h.inner}" }
+    ""
+}
+
+test "random hulls hold their points" (seed: u64) {
+    let d = Dice { state: seed }
+    let built: u64 = 0
+    for k in 0..120u64 {
+        let points: Vec<math.Vec3> = []
+        let size = d.in(0.05, 50.0)
+        let n = 4 + d.below(if k % 4 == 0 { 300 } else { 40 })
+        for i in 0..n {
+            // Balls, grids with many points in one plane, and flat boxes.
+            let v = match k % 3 {
+                0 => unit(d.spot(1.0)).scale(size)
+                1 => vec(d.below(4).to_f32(), d.below(4).to_f32(), d.below(4).to_f32()).scale(size * 0.3)
+                _ => vec(d.in(-size, size), d.in(-size, size), 0.2 * d.in(-size, size))
+            }
+            points.push(v)
+            if i % 5 == 0 { points.push(v) }
+        }
+        let r = try Hull.new(points)
+        if r is .Ok(h) {
+            built += 1
+            // More than 64 corners cannot all stay.
+            assert h.flaw(points, if n > 60 { size * 0.35 } else { size * 2.0e-3 }) == ""
+        }
+    }
+    assert built > 100
+}
+
+test "hulls from bad points are refused" {
+    let nan = 0.0f32 / 0.0
+    let corners = [vec(0.0, 0.0, 0.0), vec(1.0, 0.0, 0.0), vec(0.0, 1.0, 0.0), vec(0.0, 0.0, 1.0)]
+    assert (try Hull.new(corners)).is_ok()
+    assert (try Hull.new([corners[0], corners[1], corners[2]])).is_err()
+    assert (try Hull.new([corners[0], corners[1], corners[2], vec(1.0, 1.0, 0.0)])).is_err()
+    assert (try Hull.new([corners[0], corners[1], corners[1], corners[0]])).is_err()
+    assert (try Hull.new([corners[0], vec(1.0, 1.0, 1.0), vec(2.0, 2.0, 2.0), vec(3.0, 3.0, 3.0), vec(4.0, 4.0, 4.0)])).is_err()
+    assert (try Hull.new([corners[0], corners[1], corners[2], vec(0.0, nan, 1.0)])).is_err()
+    assert (try Hull.new([corners[0], corners[1], corners[2], vec(0.0, 1.0e9, 1.0)])).is_err()
+}
+
+test "a hull of a box is that box, and its mass is right" {
+    let points: Vec<math.Vec3> = []
+    let half = vec(0.5, 1.0, 2.0)
+    let at = Pose { p: vec(1.0, 2.0, 3.0), q: turn(vec(1.0, 2.0, 0.5), 0.7) }
+    let f = Few.box(half, at)
+    for i in 0..8u64 { points.push(f.p[i]) }
+    let r = try Hull.new(points)
+    let s = try box_hull(half, at)
+    if r is .Ok(h) {
+        if s is .Ok(g) {
+            assert h.points.len() == 8 && h.planes.len() == 6 && g.flaw(points, 1.0e-4) == ""
+            let m = h.mass(2.0)
+            let o = g.mass(2.0)
+            assert near(m.mass, 16.0, 1.0e-3) && near(o.mass, 16.0, 1.0e-3)
+            assert norm(m.center.sub(at.p)) < 1.0e-4 && norm(o.center.sub(at.p)) < 1.0e-4
+            // m/3 (b^2 + c^2) for half sizes.
+            let i = Inertia { xx: 16.0 / 3.0 * 5.0, yy: 16.0 / 3.0 * 4.25, zz: 16.0 / 3.0 * 1.25 }.turned(at.q)
+            for x in [m.inertia, o.inertia] {
+                assert near(x.xx, i.xx, 0.01) && near(x.yy, i.yy, 0.01) && near(x.zz, i.zz, 0.01)
+                assert near(x.xy, i.xy, 0.01) && near(x.xz, i.xz, 0.01) && near(x.yz, i.yz, 0.01)
+            }
+            return
+        }
+    }
+    assert false
+}
+
+test "mass agrees with counting random points" (seed: u64) {
+    let d = Dice { state: seed + 1 }
+    let kind = seed % 3
+    let h = some_hull(mut d, 1.0)
+    let (a, b, radius) = (d.spot(0.5), d.spot(0.5), 0.4f32)
+    let m = match kind {
+        0 | 1 => h.mass(1.0)
+        _ => capsule_mass(a, b, radius, 1.0)
+    }
+    let inside: f64 = 0.0
+    let sum = Fine.of(math.Vec3.ZERO)
+    let i = Inertia {}
+    let n: u64 = 60000
+    for _ in 0..n {
+        let v = d.spot(1.0)
+        let is_in = if kind < 2 { h.depth(v) <= 0.0 } else { nearest_on(a, b, v).distance_sq(v) <= radius * radius }
+        if !is_in { continue }
+        inside += 1.0
+        sum = Fine { x: sum.x + v.x.to_f64(), y: sum.y + v.y.to_f64(), z: sum.z + v.z.to_f64() }
+        i = i.add(point_inertia(8.0 / n.to_f32(), v.sub(m.center)))
+    }
+    let tolerance: f32 = 0.05
+    assert near(m.mass, 8.0 * (inside / n.to_f64()).to_f32(), tolerance * m.mass + 0.01)
+    assert near(m.center.x, (sum.x / inside).to_f32(), 0.04) && near(m.center.y, (sum.y / inside).to_f32(), 0.04) && near(m.center.z, (sum.z / inside).to_f32(), 0.04)
+    let size = i.xx + i.yy + i.zz
+    assert near(m.inertia.xx, i.xx, tolerance * size) && near(m.inertia.yy, i.yy, tolerance * size) && near(m.inertia.zz, i.zz, tolerance * size)
+    assert near(m.inertia.xy, i.xy, tolerance * size) && near(m.inertia.xz, i.xz, tolerance * size) && near(m.inertia.yz, i.yz, tolerance * size)
+}
+
+test "the furthest corner is the furthest" (seed: u64) {
+    let d = Dice { state: seed + 2 }
+    for _ in 0..50u64 {
+        let h = some_hull(mut d, 2.0)
+        for _ in 0..20u64 {
+            let way = d.spot(1.0)
+            let best = -std.f32.MAX
+            for v in h.points { best = physics.most(best, v.dot(way)) }
+            assert h.points[h.support(way)].dot(way) == best
+        }
+    }
+}
+
+test "inertia turns and inverts" (seed: u64) {
+    let d = Dice { state: seed + 3 }
+    let m = Inertia {}
+    for _ in 0..5u64 { m = m.add(point_inertia(d.in(0.1, 2.0), d.spot(2.0))) }
+    let q = d.quat()
+    let v = d.spot(1.0)
+    let one = m.turned(q).apply(v)
+    let two = rotate(q, m.apply(unrotate(q, v)))
+    assert norm(one.sub(two)) < 1.0e-4 * (m.xx + m.yy + m.zz)
+    assert norm(m.inverse().apply(m.apply(v)).sub(v)) < 1.0e-3
+    let r = Turn.new(q)
+    assert norm(r.apply(v).sub(rotate(q, v))) < 1.0e-5 && norm(r.undo(r.apply(v)).sub(v)) < 1.0e-5
+}
+
+/// The largest gap along any axis that can separate two hulls, the slow way. Negative when they
+/// overlap.
+fn slow_gap(a: Hull, b: Hull, at: Pose) -> f32 {
+    let pb: Vec<math.Vec3> = []
+    for v in b.points { pb.push(at.apply(v)) }
+    let axes: Vec<math.Vec3> = []
+    for p in a.planes { axes.push(p.n) }
+    for p in b.planes { axes.push(rotate(at.q, p.n)) }
+    for i in 0..a.edges.len() / 2 {
+        let e = a.points[a.edges[2 * i + 1].from].sub(a.points[a.edges[2 * i].from])
+        for j in 0..b.edges.len() / 2 {
+            let f = pb[b.edges[2 * j + 1].from].sub(pb[b.edges[2 * j].from])
+            let n = e.cross(f)
+            if n.length_sq() > 2.5e-5 * e.length_sq() * f.length_sq() { axes.push(unit(n)) }
+        }
+    }
+    let best = -std.f32.MAX
+    for n in axes {
+        let (a0, a1, b0, b1) = (std.f32.MAX, -std.f32.MAX, std.f32.MAX, -std.f32.MAX)
+        for v in a.points {
+            a0 = physics.least(a0, n.dot(v))
+            a1 = physics.most(a1, n.dot(v))
+        }
+        for v in pb {
+            b0 = physics.least(b0, n.dot(v))
+            b1 = physics.most(b1, n.dot(v))
+        }
+        best = physics.most(best, physics.most(b0 - a1, a0 - b1))
+    }
+    best
+}
+
+test "distances prove themselves" (seed: u64) {
+    let d = Dice { state: seed + 4 }
+    let apart: u64 = 0
+    for k in 0..400u64 {
+        let a = some_hull(mut d, 1.0)
+        let b = some_hull(mut d, 1.0)
+        let at = d.pose(if k % 2 == 0 { 1.2 } else { 3.0 })
+        let g = distance<Hull, Hull>(a, b, at)
+        let slow = slow_gap(a, b, at)
+        if g.distance > 0.0 {
+            apart += 1
+            // Both points belong to their hulls, and no point of either is nearer along the normal.
+            assert a.depth(g.a) < 1.0e-3 && b.depth(at.undo(g.b)) < 1.0e-3
+            assert norm(g.b.sub(g.a).sub(g.normal.scale(g.distance))) < 1.0e-3
+            for v in a.points { assert v.sub(g.a).dot(g.normal) < 2.0e-3 }
+            for v in b.points { assert at.apply(v).sub(g.b).dot(g.normal) > -2.0e-3 }
+            assert slow <= g.distance + 1.0e-3
+        } else {
+            assert slow < 1.0e-3
+        }
+    }
+    assert apart > 100
+}
+
+/// What is wrong with the contact points of two hulls.
+fn touch_flaw(a: Hull, b: Hull, at: Pose, t: Touch) -> str {
+    let slow = slow_gap(a, b, at)
+    if slow > physics.SPECULATIVE + 1.0e-3 { return if t.n == 0 { "" } else { "points but apart by ${slow}" } }
+    if t.n == 0 { return if slow > -1.0e-4 { "" } else { "no points but ${slow} deep" } }
+    if !near(norm(t.normal), 1.0, 1.0e-3) { return "normal" }
+    let least = t.least_gap()
+    // The shallowest way out, or one that is nearly as good.
+    if least > physics.SPECULATIVE + 1.0e-4 { return "gap ${least}, but ${slow}" }
+    if slow < 0.0 && least < 1.25 * slow - 0.012 { return "gap ${least}, but ${slow}" }
+    let deep = physics.most(-slow, 0.0)
+    for i in 0..t.n {
+        // Points of a tilted face that are still far off are kept for when it comes down.
+        if t.gap[i] > physics.SPECULATIVE { continue }
+        let far = physics.most(a.depth(t.point[i]), b.depth(at.undo(t.point[i])))
+        if far > physics.SPECULATIVE + 1.0e-3 + deep { return "point ${i} is ${far} outside" }
+        for j in 0..i { if t.id[i] == t.id[j] { return "points ${i} and ${j} have one name" } }
+    }
+    ""
+}
+
+test "contact points of hulls agree with trying every axis" (seed: u64) {
+    let d = Dice { state: seed + 5 }
+    let cuts = Cuts { now: [], next: [] }
+    let touching: u64 = 0
+    for k in 0..300u64 {
+        let a = if k % 3 == 0 { (try box_hull(vec(d.in(0.1, 1.0), d.in(0.1, 1.0), d.in(0.1, 1.0)), Pose {})).ok() ?? Hull.nothing() } else { some_hull(mut d, 1.0) }
+        let b = if k % 2 == 0 { (try box_hull(vec(d.in(0.1, 1.0), d.in(0.1, 1.0), d.in(0.1, 1.0)), Pose {})).ok() ?? Hull.nothing() } else { some_hull(mut d, 1.0) }
+        let at = d.pose(1.4)
+        let axis = Axis {}
+        let t = touch_hulls(a, b, at, mut axis, mut cuts)
+        assert touch_flaw(a, b, at, t) == ""
+        if t.n > 0 {
+            touching += 1
+            // Moved out until they nearly touch or overlap a little, as they do in a world.
+            at.p = along(at.p, d.in(-0.02, 0.03) - t.least_gap(), t.normal)
+            axis = Axis {}
+            let u = touch_hulls(a, b, at, mut axis, mut cuts)
+            assert touch_flaw(a, b, at, u) == ""
+        }
+        // Small moves from there on use what the last call remembered.
+        for _ in 0..4u64 {
+            at = Pose { p: at.p.add(d.spot(0.004)), q: unit_quat(at.q.mul(turn(d.spot(1.0), 0.004))) }
+            let u = touch_hulls(a, b, at, mut axis, mut cuts)
+            assert touch_flaw(a, b, at, u) == ""
+        }
+    }
+    assert touching > 80
+}
+
+test "moving along the normal ends every overlap of two hulls" (seed: u64) {
+    let d = Dice { state: seed + 5 }
+    let cuts = Cuts { now: [], next: [] }
+    for k in 0..200u64 {
+        let a = if k % 3 == 0 { (try box_hull(vec(d.in(0.1, 1.0), d.in(0.1, 1.0), d.in(0.1, 1.0)), Pose {})).ok() ?? Hull.nothing() } else { some_hull(mut d, 1.0) }
+        let b = if k % 2 == 0 { (try box_hull(vec(d.in(0.1, 1.0), d.in(0.1, 1.0), d.in(0.1, 1.0)), Pose {})).ok() ?? Hull.nothing() } else { some_hull(mut d, 1.0) }
+        let at = d.pose(1.4)
+        let axis = Axis {}
+        for _ in 0..40u64 {
+            let t = touch_hulls(a, b, at, mut axis, mut cuts)
+            if t.n == 0 || t.least_gap() > -0.006 { break }
+            at.p = along(at.p, -t.least_gap() - 0.004, t.normal)
+        }
+        assert slow_gap(a, b, at) > -0.012
+    }
+}
+
+test "boxes that lie on each other touch at four points" {
+    let cuts = Cuts { now: [], next: [] }
+    let a = (try box_hull(vec(1.0, 1.0, 1.0), Pose {})).ok() ?? Hull.nothing()
+    for angle in [0.0f32, 0.3, 0.7853982, 1.2] {
+        let axis = Axis {}
+        let t = touch_hulls(a, a, Pose { p: vec(0.2, 1.995, 0.1), q: turn(vec(0.0, 1.0, 0.0), angle) }, mut axis, mut cuts)
+        assert t.n == 4 && near(t.normal.y, 1.0, 1.0e-4)
+        for i in 0..4u64 { assert near(t.gap[i], -0.005, 1.0e-4) && near(t.point[i].y, 0.9975, 1.0e-3) }
+        // The four hold the middle.
+        let sum = math.Vec3.ZERO
+        for i in 0..4u64 { sum = sum.add(t.point[i].scale(0.25)) }
+        assert norm(sum.sub(vec(0.1, 0.9975, 0.05))) < 0.4
+    }
+}
+
+test "round shapes touch where their distance says" (seed: u64) {
+    let d = Dice { state: seed + 6 }
+    let touching: u64 = 0
+    for k in 0..600u64 {
+        let h = some_hull(mut d, 1.0)
+        let at = d.pose(1.6)
+        let r = d.in(0.05, 0.5)
+        let is_ball = k % 2 == 0
+        let p = at.p
+        let q = if is_ball { p } else { p.add(d.spot(0.8)) }
+        if !is_ball && p.distance_sq(q) < 0.01 { continue }
+        let t = if is_ball { touch_hull_sphere(h, p, r) } else { touch_hull_capsule(h, p, q, r) }
+        let g = distance<Hull, Few>(h, Few.line(p, q), Pose {})
+        if g.distance > r + physics.SPECULATIVE + 1.0e-3 {
+            assert t.n == 0
+        } else if g.distance > 0.001 && g.distance < r + physics.SPECULATIVE - 1.0e-3 {
+            touching += 1
+            assert t.n > 0 && near(t.least_gap(), g.distance - r, 0.006) && t.normal.dot(g.normal) > 0.99
+        } else if g.distance == 0.0 {
+            assert t.n > 0 && t.least_gap() < -r + 1.0e-3
+        }
+        // And two round ones.
+        let a = Round { a: d.spot(0.5), b: d.spot(0.5), radius: d.in(0.05, 0.5) }
+        if a.a.distance_sq(a.b) < 0.01 { continue }
+        let u = if is_ball { touch_round_sphere(a, p, r) } else { touch_capsules(a, Round { a: p, b: q, radius: r }) }
+        let f = distance<Few, Few>(Few.line(a.a, a.b), Few.line(p, q), Pose {})
+        let gap = f.distance - r - a.radius
+        if gap > physics.SPECULATIVE + 1.0e-3 { assert u.n == 0 }
+        if gap < physics.SPECULATIVE - 1.0e-3 && f.distance > 0.01 { assert u.n > 0 && near(u.least_gap(), gap, 0.004) && u.normal.dot(f.normal) > 0.98 }
+    }
+    assert touching > 40
+}
+
+test "the first touch is neither late nor much too early" (seed: u64) {
+    let d = Dice { state: seed + 7 }
+    let hits: u64 = 0
+    for _ in 0..120u64 {
+        let a = some_hull(mut d, 1.0)
+        let b = some_hull(mut d, 0.5)
+        let from = unit(d.spot(1.0)).scale(4.0)
+        let q = d.quat()
+        let still = Sweep {}
+        let sweep = Sweep { local: b.center, c0: from, c1: from.neg().add(d.spot(1.0)), q0: q, q1: unit_quat(q.mul(turn(d.spot(1.0), d.in(-0.7, 0.7)))) }
+        let hit = first_touch<Hull, Hull>(a, 0.0, still, b, 0.0, sweep, 1.0)
+        let end: f32 = 1.0
+        if hit is .Some(t) {
+            hits += 1
+            end = t
+            assert distance<Hull, Hull>(a, b, sweep.pose_at(t)).distance <= 1.3 * physics.SLOP
+        }
+        for k in 0..200u64 { assert distance<Hull, Hull>(a, b, sweep.pose_at(end * k.to_f32() / 200.0)).distance > 0.0 }
+    }
+    assert hits > 60
+}
+
+test "poses undo themselves" (seed: u64) {
+    let d = Dice { state: seed + 8 }
+    let a = d.pose(5.0)
+    let b = d.pose(5.0)
+    let v = d.spot(3.0)
+    assert norm(a.undo(a.apply(v)).sub(v)) < 1.0e-4
+    assert norm(a.to(b).apply(v).sub(a.undo(b.apply(v)))) < 1.0e-4
+    assert norm(a.then(a.to(b)).apply(v).sub(b.apply(v))) < 1.0e-4
+    let u = unit(v)
+    assert norm(rotate(facing_z(v), vec(0.0, 0.0, 1.0)).sub(u)) < 1.0e-4 && norm(rotate(facing_x(v), vec(1.0, 0.0, 0.0)).sub(u)) < 1.0e-4
+    assert norm(rotate(facing_z(vec(0.0, 0.0, -1.0)), vec(0.0, 0.0, 1.0)).sub(vec(0.0, 0.0, -1.0))) < 1.0e-5
+    let n = across(u)
+    assert near(n.dot(u), 0.0, 1.0e-5) && near(norm(n), 1.0, 1.0e-5)
+    assert norm(turn(vec(0.0, 0.0, 2.0), 1.5707963).mul_vec3(vec(1.0, 0.0, 0.0)).sub(vec(0.0, 1.0, 0.0))) < 1.0e-5
+}
+
+test "joint axes are the derivatives of the angles" (seed: u64) {
+    let d = Dice { state: seed + 9 }
+    for _ in 0..50u64 {
+        let qa = d.quat()
+        let rel = turn(d.spot(1.0), d.in(-1.8, 1.8))
+        let k = Arms { ra: math.Vec3.ZERO, rb: math.Vec3.ZERO, d: math.Vec3.ZERO, qa: qa, rel: rel, point: Inertia {} }
+        let spin = unit(d.spot(1.0))
+        let h: f32 = 0.004
+        let later = between(qa, turn(spin, h).mul(qa.mul(rel)))
+        let before = between(qa, turn(spin, -h).mul(qa.mul(rel)))
+        assert near(physics.unwind(twist_of(later) - twist_of(before)) / (2.0 * h), twist_axis(k).dot(spin), 0.02)
+        if swing_of(rel) > 0.1 { assert near((swing_of(later) - swing_of(before)) / (2.0 * h), swing_axis(k).dot(spin), 0.02) }
+        let (x, y) = hinge_axes(k)
+        assert near((later.x - before.x) / (2.0 * h), x.dot(spin), 0.01) && near((later.y - before.y) / (2.0 * h), y.dot(spin), 0.01)
+    }
+}
